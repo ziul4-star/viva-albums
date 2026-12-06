@@ -1,6 +1,3 @@
-// Domain model — mirrors §3 of docs/CONTEXTO_PROJETO.md (v2).
-// Pure types: safe to import from server and client code.
-
 export type ISODate = string;
 export type MM = number;
 export type Norm = number; // 0..1
@@ -13,17 +10,17 @@ export interface Rect {
   h: Norm;
 }
 
-export type CropMode = 'center' | 'face' | 'saliency' | 'manual';
+export type CropMode = 'center' | 'face' | 'manual';
 
 export interface Crop {
-  cx: Norm; // center of the visible window, image coords
+  cx: Norm;
   cy: Norm;
   zoom: number; // >= 1; 1 = cover fit
 }
 
 export interface Frame {
   id: ID;
-  rect: Rect; // relative to the trim of the canvas (spread or cover)
+  rect: Rect; // relative to trim (0..1)
   imageId?: ID;
   crop: Crop;
   cropMode: CropMode;
@@ -31,7 +28,7 @@ export interface Frame {
 }
 
 export interface SpreadLayoutState {
-  treeKey?: string; // grammar in §4.2.7
+  treeKey?: string;
   candidateIndex: number;
   locked: boolean;
   score?: number;
@@ -40,10 +37,11 @@ export interface SpreadLayoutState {
 
 export interface Spread {
   id: ID;
-  kind: 'cover' | 'spread';
-  frames: Frame[]; // frame order == photo order referenced by treeKey
+  kind: 'spread';
+  frames: Frame[];
   layout: SpreadLayoutState;
   background?: { color: string };
+  flagged?: boolean;
   notes?: string;
 }
 
@@ -55,17 +53,25 @@ export interface FaceRect {
   confidence: Norm;
 }
 
-/** Spike-only: where the preview pixels come from (the product uses the disk cache, §8.1). */
-export type ImageSource =
-  | { kind: 'pexels'; photoId: number; forceAspect?: boolean }
-  | { kind: 'upload' }
-  | { kind: 'fixture'; seed: number };
+export type ColorLabel = 'red' | 'yellow' | 'green' | 'blue' | 'purple';
+
+export interface PhotoAdjustments {
+  exposure: number;    // -1.50 .. +1.50 EV (passo 0.05)
+  highlights: number;  // -50 .. +50
+  shadows: number;     // -50 .. +50
+  contrast: number;    // -50 .. +50
+  temperature: number; // -40 .. +40 (frio/azul <-> quente/âmbar)
+  saturation: number;  // -100 .. +50 (-100 = P&B puro)
+}
 
 export interface ImageAsset {
   id: ID;
-  path: string;
+  filePath: string;
+  fileName: string;
+  fileSize: number;
+  modifiedAtMs: number;
   fingerprint: string;
-  fullHash?: string;
+  previewVersion: number;
   widthPx: number;
   heightPx: number;
   aspect: number;
@@ -78,14 +84,11 @@ export interface ImageAsset {
     aperture?: string;
   };
   rating: 0 | 1 | 2 | 3 | 4 | 5;
-  colorLabel?: string;
+  colorLabel?: ColorLabel;
   isFavorite: boolean;
   faces?: FaceRect[];
-  qualityScore?: Norm;
-  status: 'ok' | 'missing' | 'modified';
-  source: ImageSource;
-  credit?: string;
-  moment?: string; // demo datasets only (label shown in tooltips)
+  adjustments?: PhotoAdjustments;
+  status: 'ok' | 'missing';
 }
 
 export interface Bin {
@@ -95,7 +98,6 @@ export interface Bin {
   isSystem: boolean;
 }
 
-/** §4.3 score weights. Spike: calibratable per project to run sessions with photographers. */
 export interface ScoreWeights {
   fold: number;
   crop: number;
@@ -110,49 +112,43 @@ export interface ProjectSettings {
   scoreWeights?: Partial<ScoreWeights>;
   photoSpacing: MM;
   outerMargin: MM;
+  symmetricPageMargin?: boolean; // aplica outerMargin também junto à dobra em layouts por página
+  panoramicFullBleed?: boolean;  // mantém lâminas panorâmicas 1-foto (0~F) sangradas [0,0,trimW,trimH]
+  frameBorderMM: MM;             // espessura do filete na foto (0..5 mm)
+  frameBorderColor: string;      // cor hex do filete (ex.: '#ffffff')
   background: { color: string };
   defaultCropMode: CropMode;
   maxCropLoss: Norm;
   minFrameMM: MM;
 }
 
-export interface CoverSpec {
-  type: 'photo_wrap' | 'flush' | 'material' | 'none';
-  boardWidthMM: MM;
-  boardHeightMM: MM;
-  spineTable: [number, MM][];
-  wrapMM: MM;
-  hingeMM: MM;
-  imprint?: { positions: ('spine' | 'front')[]; maxChars: number };
-}
-
-export interface LabExportFormat {
-  format: 'jpeg' | 'tiff';
-  jpegQuality?: number;
-  iccProfile: string;
-  layout: 'spread' | 'single_pages';
-  fileNameTemplate: string;
-  submissionUrl?: string;
-}
+export type AlbumPresetId = 'preset_15x21' | 'preset_20x30' | 'preset_30x30' | 'preset_custom';
+export type AutoBuildRule = 'two_per_spread' | 'alternating_1_2' | 'one_per_spread';
+export type ExportFormat = 'jpeg' | 'tiff';
 
 export interface AlbumSpec {
-  id: ID;
-  labName: string;
-  productName: string;
-  region: string;
+  id: AlbumPresetId;
+  name: string;
+  label: string;
+  spreadWidthCM: number;
+  spreadHeightCM: number;
   page: { widthMM: MM; heightMM: MM };
-  bleedMM: MM;
-  safeZoneMM: MM;
-  dpi: number;
-  pages: { min: number; max: number; step: number };
-  pageUnit?: 'sides' | 'spreads';
-  binding: 'layflat' | 'standard';
+  bleedMM: 0;
+  safeZoneMM: 0;
+  dpi: 300;
+  binding: 'layflat';
   foldBandMM: MM;
-  cover: CoverSpec;
-  export: LabExportFormat;
-  source: 'lab_api' | 'public_spec' | 'manual';
-  labApproved: boolean;
-  lastValidated?: ISODate | null;
+  startsWith: 'full_spread';
+  endsWith: 'full_spread';
+  includeFullSpread: true;
+  autoBuildRule?: AutoBuildRule;
+  export: {
+    format: ExportFormat;
+    jpegQuality: number;
+    iccProfile: 'sRGB';
+    layout: 'spread';
+    fileNameTemplate: string;
+  };
   specHash?: string;
 }
 
@@ -160,13 +156,12 @@ export interface Project {
   id: ID;
   schemaVersion: number;
   name: string;
+  filePath?: string;
   albumSpec: AlbumSpec;
-  cover: Spread;
   spreads: Spread[];
   images: Record<ID, ImageAsset>;
   bins: Bin[];
   settings: ProjectSettings;
-  proofingSessionId?: ID;
   exportOverrides?: string[];
   createdAt: ISODate;
   updatedAt: ISODate;
@@ -186,64 +181,47 @@ export interface ValidationIssue {
   suggestedFix?: string;
 }
 
-// ---------- Proofing (cloud) ----------
-
-export type ProofStatus = 'draft' | 'in_review' | 'changes_requested' | 'approved' | 'archived';
-export type SpreadProofStatus = 'pending' | 'approved' | 'changes_requested';
-
-/** Geometry needed to render a spread snapshot without the full spec. */
-export interface CanvasGeometrySnapshot {
-  kind: 'spread' | 'cover';
-  trimW: MM;
-  trimH: MM;
-  foldX: number;
-  foldBandMM: MM;
-}
-
-export interface SpreadProof {
-  spreadId: ID;
-  label: string;
-  version: number;
-  contentHash: string;
-  status: SpreadProofStatus;
-  spread: Spread; // snapshot (no faces anywhere — §6.5)
-  geometry: CanvasGeometrySnapshot;
-}
-
-export interface ProofImage {
+export interface RecentProjectEntry {
   id: ID;
-  aspect: number;
-  fingerprint: string;
-  source: ImageSource;
-}
-
-export interface ProofSnapshot {
-  spreads: SpreadProof[];
-  images: Record<ID, ProofImage>;
-  background: string;
-}
-
-export interface ProofComment {
-  id: ID;
-  spreadId: ID;
-  spreadVersion: number;
-  frameId: ID | null;
-  anchor: { x: Norm; y: Norm };
-  authorName: string;
-  role: 'client' | 'photographer';
-  text: string;
-  type: 'change_request' | 'question' | 'approval';
-  resolved: boolean;
-  stale: boolean; // derived at read time, never stored
-  createdAt: ISODate;
-}
-
-export interface ProofSessionView {
-  id: ID;
-  albumName: string;
-  status: ProofStatus;
-  publishedVersion: number;
-  snapshot: ProofSnapshot;
-  comments: ProofComment[];
+  name: string;
+  filePath: string;
+  presetName: string;
+  spreadCount: number;
+  imageCount: number;
   updatedAt: ISODate;
+}
+
+export interface AppPreferences {
+  photoshopPath: string | null;
+  lastExportDir: string | null;
+  lastProjectDir: string | null;
+  defaultJpegQuality?: number;
+  invertTimelineWheel?: boolean;
+  lastBorderStyle?: {
+    outerMargin: number;
+    photoSpacing: number;
+    symmetricPageMargin: boolean;
+    panoramicFullBleed: boolean;
+    frameBorderMM: number;
+    frameBorderColor: string;
+    backgroundColor: string;
+  };
+  lastCustomSpec?: {
+    name: string;
+    spreadWidthCM: number;
+    spreadHeightCM: number;
+    autoBuildRule: AutoBuildRule;
+  };
+}
+
+export interface ExportProgress {
+  current: number;
+  total: number;
+  fileName: string;
+}
+
+export interface ImportFileResult {
+  asset?: ImageAsset;
+  error?: string;
+  filePath: string;
 }

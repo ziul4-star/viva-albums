@@ -1,148 +1,41 @@
-'use client';
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { VirtuosoGrid } from 'react-virtuoso';
+import { FolderOpen, ImagePlus, Search, SlidersHorizontal, Sparkles } from 'lucide-react';
 import type { ImageAsset } from '@/lib/album/types';
+import { hasPhotoAdjustments } from '@/lib/album/colorAdjust';
 import { DND_IMAGES, hasImageDrag, readDragIds } from '@/components/SpreadView';
 import { currentSpread, findSpread, useEd, useEditorStore } from '@/lib/album/store';
 import { imageSrc } from '@/lib/album/geometry';
 import { addImages, addImagesToSpread, canvasLabel, chronoCompare, computeUsage, insertSpread, uid } from '@/lib/album/ops';
-import { hashString } from '@/lib/album/labs';
-import { cacheUploadedPreview, healServerPreviewFromElement } from '@/lib/album/export';
+import { getDesktop } from '@/lib/electronApi';
+import type { ContextMenuState } from './ContextMenu';
 
 type Filter = 'all' | 'unused' | 'used';
+type Orientation = 'all' | 'landscape' | 'portrait' | 'square';
 type Sort = 'date' | 'name' | 'rating';
 
-// ---------------------------------------------------------------- import pipeline (Fluxo F)
-
-export async function fingerprintFile(file: File): Promise<string> {
-  const MB = 1024 * 1024;
-  try {
-    const head = new Uint8Array(await file.slice(0, MB).arrayBuffer());
-    const tail = file.size > MB ? new Uint8Array(await file.slice(Math.max(MB, file.size - MB)).arrayBuffer()) : new Uint8Array(0);
-    const size = new TextEncoder().encode(String(file.size));
-    const buf = new Uint8Array(size.length + head.length + tail.length);
-    buf.set(size, 0);
-    buf.set(head, size.length);
-    buf.set(tail, size.length + head.length);
-    const digest = await crypto.subtle.digest('SHA-256', buf);
-    return 'u' + Array.from(new Uint8Array(digest).slice(0, 20), (b) => b.toString(16).padStart(2, '0')).join('');
-  } catch {
-    return 'u' + hashString(`${file.name}|${file.size}|${file.lastModified}`) + hashString(file.name);
-  }
+interface TrayProps {
+  heightPx: number;
+  onAutoBuild: () => void;
+  onOpenContextMenu: (menu: ContextMenuState) => void;
+  onOpenLightbox: (img: ImageAsset) => void;
 }
 
-function toJpeg(bmp: ImageBitmap, long: number, q: number): Promise<Blob> {
-  const scale = Math.min(1, long / Math.max(bmp.width, bmp.height));
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(bmp.width * scale));
-  canvas.height = Math.max(1, Math.round(bmp.height * scale));
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return Promise.reject(new Error('no 2d context'));
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-  return new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob'))), 'image/jpeg', q));
-}
-
-const pad = (n: number) => String(n).padStart(2, '0');
-const wallClock = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-
-export async function relinkProjectFiles(
-  files: FileList,
-  assets: ImageAsset[],
-  onProgress?: (done: number, total: number) => void,
-): Promise<number> {
-  const arr = Array.from(files).filter((f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|heic|avif)$/i.test(f.name));
-  const byFp = new Map(assets.map((a) => [a.fingerprint, a]));
-  const byName = new Map(assets.map((a) => [a.path.toLowerCase(), a]));
-  let relinked = 0;
-  let done = 0;
-  for (const file of arr) {
-    try {
-      const fp = await fingerprintFile(file);
-      const target = byFp.get(fp) ?? byName.get(file.name.toLowerCase());
-      const targetFp = target?.fingerprint ?? fp;
-      const bmp = await createImageBitmap(file);
-      const [l0, l1, l2] = await Promise.all([toJpeg(bmp, 256, 0.75), toJpeg(bmp, 1024, 0.85), toJpeg(bmp, 2048, 0.88)]);
-      bmp.close();
-      await cacheUploadedPreview(targetFp, l2, l1, l0);
-      const fd = new FormData();
-      fd.set('fingerprint', targetFp);
-      fd.set('l0', l0, 'l0.jpg');
-      fd.set('l1', l1, 'l1.jpg');
-      fd.set('l2', l2, 'l2.jpg');
-      const res = await fetch('/api/previews', { method: 'POST', body: fd });
-      if (res.ok && target) relinked++;
-    } catch {
-      // Skip unreadable file
-    }
-    done++;
-    onProgress?.(done, arr.length);
-  }
-  return relinked;
-}
-
-async function importOne(file: File): Promise<ImageAsset> {
-  const [fingerprint, bmp] = await Promise.all([fingerprintFile(file), createImageBitmap(file)]);
-  let meta: Record<string, unknown> | null = null;
-  try {
-    const exifr = (await import('exifr')).default;
-    meta = (await exifr.parse(file, { tiff: true, exif: true, xmp: true, gps: false, icc: false, iptc: false, jfif: false, ihdr: false })) ?? null;
-  } catch {
-    meta = null;
-  }
-  const [l0, l1, l2] = await Promise.all([toJpeg(bmp, 256, 0.75), toJpeg(bmp, 1024, 0.85), toJpeg(bmp, 2048, 0.88)]);
-  await cacheUploadedPreview(fingerprint, l2, l1, l0);
-  const fd = new FormData();
-  fd.set('fingerprint', fingerprint);
-  fd.set('l0', l0, 'l0.jpg');
-  fd.set('l1', l1, 'l1.jpg');
-  fd.set('l2', l2, 'l2.jpg');
-  const res = await fetch('/api/previews', { method: 'POST', body: fd });
-  if (!res.ok) throw new Error('upload');
-  const dto = meta?.DateTimeOriginal instanceof Date ? meta.DateTimeOriginal : new Date(file.lastModified);
-  const ratingRaw = typeof meta?.Rating === 'number' ? meta.Rating : 0;
-  const rating = Math.max(0, Math.min(5, Math.round(ratingRaw))) as ImageAsset['rating'];
-  const fnum = typeof meta?.FNumber === 'number' ? `f/${meta.FNumber}` : undefined;
-  const exp = typeof meta?.ExposureTime === 'number' ? (meta.ExposureTime >= 1 ? `${meta.ExposureTime}s` : `1/${Math.round(1 / meta.ExposureTime)}`) : undefined;
-  const asset: ImageAsset = {
-    id: uid(),
-    path: file.name,
-    fingerprint,
-    widthPx: bmp.width,
-    heightPx: bmp.height,
-    aspect: bmp.width / bmp.height,
-    exif: {
-      captureTime: wallClock(dto),
-      camera: [meta?.Make, meta?.Model].filter((x) => typeof x === 'string').join(' ') || undefined,
-      lens: typeof meta?.LensModel === 'string' ? meta.LensModel : undefined,
-      iso: typeof meta?.ISO === 'number' ? meta.ISO : undefined,
-      aperture: fnum,
-      shutter: exp,
-    },
-    rating,
-    isFavorite: rating === 5,
-    status: 'ok',
-    source: { kind: 'upload' },
-  };
-  bmp.close();
-  return asset;
-}
-
-// ---------------------------------------------------------------- component
-
-export function Tray({ onAutoBuild }: { onAutoBuild: () => void }) {
+export function Tray({ heightPx, onAutoBuild, onOpenContextMenu, onOpenLightbox }: TrayProps) {
   const project = useEd((s) => s.project);
   const selection = useEd((s) => s.traySelection);
   const store = useEditorStore();
   const [bin, setBin] = useState<string>('all');
   const [filter, setFilter] = useState<Filter>('all');
+  const [orientation, setOrientation] = useState<Orientation>('all');
   const [sort, setSort] = useState<Sort>('date');
   const [minRating, setMinRating] = useState(0);
+  const [search, setSearch] = useState('');
   const [zoom, setZoom] = useState(112);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [binOver, setBinOver] = useState<string | null>(null);
   const [newBinName, setNewBinName] = useState<string | null>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
+  const [dropFilesOver, setDropFilesOver] = useState(false);
   const st = () => store.getState();
 
   const usage = useMemo(() => computeUsage(project), [project]);
@@ -159,11 +52,42 @@ export function Tray({ onAutoBuild }: { onAutoBuild: () => void }) {
     }
     if (filter === 'unused') arr = arr.filter((a) => !usage.has(a.id));
     else if (filter === 'used') arr = arr.filter((a) => usage.has(a.id));
+    if (orientation === 'landscape') arr = arr.filter((a) => a.aspect > 1.05);
+    else if (orientation === 'portrait') arr = arr.filter((a) => a.aspect < 0.95);
+    else if (orientation === 'square') arr = arr.filter((a) => a.aspect >= 0.95 && a.aspect <= 1.05);
     if (minRating > 0) arr = arr.filter((a) => a.rating >= minRating);
-    const byName = (a: ImageAsset, b: ImageAsset) => a.path.localeCompare(b.path, undefined, { numeric: true });
+    if (search.trim()) {
+      const q = search.trim().toLowerCase();
+      arr = arr.filter((a) => a.fileName.toLowerCase().includes(q));
+    }
+    const byName = (a: ImageAsset, b: ImageAsset) => a.fileName.localeCompare(b.fileName, undefined, { numeric: true });
     arr.sort(sort === 'name' ? byName : sort === 'rating' ? (a, b) => b.rating - a.rating || chronoCompare(a, b) : chronoCompare);
     return arr;
-  }, [images, bins, bin, filter, sort, minRating, usage]);
+  }, [images, bins, bin, filter, orientation, sort, minRating, search, usage]);
+
+  const runImportPaths = async (filePaths: string[]) => {
+    if (!filePaths.length || progress) return;
+    setProgress({ done: 0, total: filePaths.length });
+    const desktop = getDesktop();
+    const unsub = desktop.onImportProgress((p) => setProgress({ done: p.done, total: p.total }));
+    try {
+      const results = await desktop.importImages(filePaths);
+      const assets = results.map((r) => r.asset).filter((a): a is ImageAsset => !!a);
+      const failed = results.filter((r) => r.error).length;
+      let stats = { added: 0, skipped: 0 };
+      if (assets.length) {
+        st().commit('Importar fotos', (d) => void (stats = addImages(d, assets)), 'import');
+        void desktop.watchProjectFiles(Object.values(st().project.images));
+      }
+      st().toast(
+        `${stats.added} foto(s) importada(s)${stats.skipped ? `, ${stats.skipped} duplicada(s)` : ''}${failed ? `, ${failed} falha(s)` : ''}`,
+        failed ? 'warn' : 'ok',
+      );
+    } finally {
+      unsub();
+      setProgress(null);
+    }
+  };
 
   const onItemClick = (id: string, e: React.MouseEvent) => {
     const s = st();
@@ -177,7 +101,12 @@ export function Tray({ onAutoBuild }: { onAutoBuild: () => void }) {
       }
     }
     if (e.metaKey || e.ctrlKey) {
-      s.set({ traySelection: s.traySelection.includes(id) ? s.traySelection.filter((x) => x !== id) : [...s.traySelection, id], trayAnchor: id });
+      s.set({
+        traySelection: s.traySelection.includes(id)
+          ? s.traySelection.filter((x) => x !== id)
+          : [...s.traySelection, id],
+        trayAnchor: id,
+      });
       return;
     }
     s.set({ traySelection: [id], trayAnchor: id });
@@ -185,88 +114,97 @@ export function Tray({ onAutoBuild }: { onAutoBuild: () => void }) {
 
   const addToCurrent = (ids: string[]) => {
     const s = st();
-    const sp = currentSpread(s);
-    if (!sp || (sp.kind === 'cover' && s.project.spreads.length === 0)) {
-      s.commit('Novo spread com fotos', (d) => void insertSpread(d, d.spreads.length, ids));
-      s.setCurrent(s.project.spreads.length - 1);
+    if (s.project.spreads.length === 0) {
+      s.commit('Nova lâmina com fotos', (d) => void insertSpread(d, 0, ids));
+      s.setCurrent(0);
       return;
     }
-    s.commit('Adicionar fotos ao spread', (d) => {
+    const sp = currentSpread(s);
+    if (!sp) return;
+    s.commit('Adicionar fotos à lâmina', (d) => {
       const target = findSpread(d, sp.id);
       if (target) addImagesToSpread(d, target, ids);
     });
   };
 
-  const onImport = async (files: FileList | null) => {
-    if (!files || !files.length) return;
-    const arr = Array.from(files).filter((f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|heic|avif)$/i.test(f.name));
-    let done = 0;
-    let added = 0;
-    let skipped = 0;
-    let failed = 0;
-    setProgress({ done: 0, total: arr.length });
-    let batch: ImageAsset[] = [];
-    const flush = () => {
-      if (!batch.length) return;
-      const b = batch;
-      batch = [];
-      let res = { added: 0, skipped: 0 };
-      st().commit('Importar fotos', (d) => void (res = addImages(d, b)), 'import');
-      added += res.added;
-      skipped += res.skipped;
-    };
-    const queue = [...arr];
-    const worker = async () => {
-      for (let f = queue.shift(); f; f = queue.shift()) {
-        try {
-          batch.push(await importOne(f));
-          if (batch.length >= 6) flush();
-        } catch {
-          failed++;
-        }
-        done++;
-        setProgress({ done, total: arr.length });
-      }
-    };
-    await Promise.all([worker(), worker(), worker()]);
-    flush();
-    setProgress(null);
-    st().toast(
-      `${added} importada(s)${skipped ? `, ${skipped} duplicada(s) ignorada(s)` : ''}${failed ? `, ${failed} não suportada(s) (RAW exige o core nativo)` : ''}`,
-      failed ? 'warn' : 'ok',
-    );
-  };
-
   const tabCls = (active: boolean, over: boolean) =>
-    `whitespace-nowrap rounded px-2 py-1 text-xs ${over ? 'bg-sky-600 text-white' : active ? 'bg-neutral-700 text-white' : 'text-neutral-400 hover:text-white'}`;
+    `whitespace-nowrap rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+      over
+        ? 'bg-sky-600 text-white'
+        : active
+          ? 'bg-[#252936] text-white ring-1 ring-white/10'
+          : 'text-neutral-400 hover:bg-white/5 hover:text-white'
+    }`;
 
   return (
-    <section className="flex h-[clamp(190px,30vh,330px)] shrink-0 flex-col border-t border-neutral-800 bg-neutral-900/60">
-      <div className="flex flex-wrap items-center gap-2 border-b border-neutral-800 px-3 py-1.5">
-        <button onClick={() => fileRef.current?.click()} className="rounded bg-neutral-700 px-2.5 py-1 text-xs font-semibold hover:bg-neutral-600" disabled={!!progress}>
-          {progress ? `Importando ${progress.done}/${progress.total}…` : 'Importar'}
-        </button>
-        <input
-          ref={fileRef}
-          type="file"
-          multiple
-          accept="image/*"
-          className="hidden"
-          onChange={(e) => {
-            void onImport(e.target.files);
-            e.target.value = '';
+    <section
+      style={{ height: heightPx }}
+      className={`flex shrink-0 flex-col border-t border-white/10 bg-[#14161b] ${dropFilesOver ? 'ring-2 ring-inset ring-sky-400' : ''}`}
+      onDragOver={(e) => {
+        if (e.dataTransfer.files?.length) {
+          e.preventDefault();
+          setDropFilesOver(true);
+        }
+      }}
+      onDragLeave={() => setDropFilesOver(false)}
+      onDrop={async (e) => {
+        if (!e.dataTransfer.files?.length) return;
+        e.preventDefault();
+        setDropFilesOver(false);
+        const desktop = getDesktop();
+        const rawPaths = Array.from(e.dataTransfer.files)
+          .map((f) => desktop.getPathForFile(f))
+          .filter(Boolean);
+        if (!rawPaths.length) return;
+        const imagePaths = await desktop.scanPathsForImages(rawPaths);
+        await runImportPaths(imagePaths);
+      }}
+    >
+      {/* Tray toolbar */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-white/10 bg-[#16181f] px-3 py-1.5">
+        <button
+          onClick={async () => {
+            const files = await getDesktop().pickImageFiles();
+            await runImportPaths(files);
           }}
-        />
-        <button onClick={onAutoBuild} className="rounded bg-violet-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-violet-500" title="Gera o álbum inteiro (§4.1)">
-          ✦ Auto Build
+          disabled={!!progress}
+          className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#222631] px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-[#2b303e] disabled:opacity-50"
+        >
+          <ImagePlus className="h-3.5 w-3.5" />
+          {progress ? `Importando ${progress.done}/${progress.total}…` : 'Importar Fotos'}
         </button>
-        <span className="mx-1 h-4 w-px bg-neutral-700" />
+
+        <button
+          onClick={async () => {
+            const files = await getDesktop().pickImageFolder();
+            await runImportPaths(files);
+          }}
+          disabled={!!progress}
+          className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1c1f27] px-2.5 py-1 text-xs font-medium text-neutral-200 transition hover:bg-[#252936] disabled:opacity-50"
+          title="Importar todas as fotos de uma pasta"
+        >
+          <FolderOpen className="h-3.5 w-3.5" />
+          Pasta
+        </button>
+
+        <button
+          onClick={onAutoBuild}
+          className="flex items-center gap-1.5 rounded-lg bg-violet-600 px-2.5 py-1 text-xs font-semibold text-white shadow-sm transition hover:bg-violet-500"
+          title="Distribuir fotos automaticamente conforme o tamanho do álbum"
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          Montar Álbum
+        </button>
+
+        <span className="mx-0.5 h-4 w-px bg-white/10" />
+
+        {/* Bins */}
         <div className="flex items-center gap-1">
           <button className={tabCls(bin === 'all', false)} onClick={() => setBin('all')}>
             Todas ({Object.keys(images).length})
           </button>
           <button className={tabCls(bin === 'favs', false)} onClick={() => setBin('favs')}>
-            ♥ Favoritas ({favCount})
+            ♥ ({favCount})
           </button>
           {bins.map((b) => (
             <span key={b.id} className="group relative">
@@ -283,19 +221,18 @@ export function Tray({ onAutoBuild }: { onAutoBuild: () => void }) {
                   e.preventDefault();
                   setBinOver(null);
                   const ids = readDragIds(e);
-                  st().commit(`Adicionar ao bin ${b.name}`, (d) => {
+                  st().commit(`Adicionar ao grupo ${b.name}`, (d) => {
                     const target = d.bins.find((x) => x.id === b.id);
                     if (target) target.imageIds = Array.from(new Set([...target.imageIds, ...ids]));
                   });
                 }}
-                title="Solte fotos aqui para adicioná-las ao bin"
               >
                 {b.name} ({b.imageIds.length})
               </button>
               <button
                 className="absolute -right-1 -top-1 hidden h-4 w-4 rounded-full bg-neutral-600 text-[9px] leading-4 group-hover:block"
                 onClick={() => {
-                  st().commit('Remover bin', (d) => void (d.bins = d.bins.filter((x) => x.id !== b.id)));
+                  st().commit('Remover grupo', (d) => void (d.bins = d.bins.filter((x) => x.id !== b.id)));
                   if (bin === b.id) setBin('all');
                 }}
               >
@@ -311,7 +248,7 @@ export function Tray({ onAutoBuild }: { onAutoBuild: () => void }) {
                 const trimmed = newBinName.trim();
                 if (trimmed) {
                   const ids = st().traySelection;
-                  st().commit('Criar bin', (d) => void d.bins.push({ id: uid(), name: trimmed.slice(0, 40), imageIds: ids, isSystem: false }));
+                  st().commit('Criar grupo', (d) => void d.bins.push({ id: uid(), name: trimmed.slice(0, 40), imageIds: ids, isSystem: false }));
                 }
                 setNewBinName(null);
               }}
@@ -323,33 +260,50 @@ export function Tray({ onAutoBuild }: { onAutoBuild: () => void }) {
                 onKeyDown={(e) => {
                   if (e.key === 'Escape') setNewBinName(null);
                 }}
-                placeholder="Nome do bin…"
-                className="w-28 rounded border border-neutral-600 bg-neutral-950 px-2 py-0.5 text-xs text-white outline-none focus:border-amber-500"
+                placeholder="Nome…"
+                className="w-24 rounded border border-neutral-600 bg-neutral-950 px-2 py-0.5 text-xs text-white outline-none focus:border-amber-500"
               />
-              <button type="submit" className="rounded bg-amber-500 px-2 py-0.5 text-xs font-semibold text-neutral-950 hover:bg-amber-400">
-                Criar
-              </button>
-              <button type="button" onClick={() => setNewBinName(null)} className="rounded px-1.5 py-0.5 text-xs text-neutral-400 hover:text-white">
-                ✕
+              <button type="submit" className="rounded bg-amber-500 px-2 py-0.5 text-xs font-semibold text-neutral-950">
+                OK
               </button>
             </form>
           ) : (
             <button
               className="rounded px-1.5 py-0.5 text-sm text-neutral-400 hover:text-white"
-              title="Novo bin com as fotos selecionadas"
-              onClick={() => setNewBinName(`Bin ${bins.length + 1}`)}
+              title="Novo grupo de seleção"
+              onClick={() => setNewBinName(`Seleção ${bins.length + 1}`)}
             >
               +
             </button>
           )}
         </div>
-        <div className="ml-auto flex items-center gap-2 text-xs text-neutral-400">
-          <select value={filter} onChange={(e) => setFilter(e.target.value as Filter)} className="rounded bg-neutral-800 px-1.5 py-1">
+
+        {/* Right filters */}
+        <div className="ml-auto flex flex-wrap items-center gap-2 text-xs text-neutral-400">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2 top-1.5 h-3 w-3 text-neutral-500" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Buscar…"
+              className="w-28 rounded-lg border border-white/10 bg-[#1c1f27] py-1 pl-6 pr-2 text-xs text-neutral-200 placeholder-neutral-500 outline-none focus:border-amber-500/60"
+            />
+          </div>
+
+          <select value={filter} onChange={(e) => setFilter(e.target.value as Filter)} className="rounded-lg border border-white/10 bg-[#1c1f27] px-2 py-1 text-neutral-200 outline-none">
             <option value="all">Todas</option>
             <option value="unused">Não usadas</option>
             <option value="used">Usadas</option>
           </select>
-          <select value={minRating} onChange={(e) => setMinRating(Number(e.target.value))} className="rounded bg-neutral-800 px-1.5 py-1">
+
+          <select value={orientation} onChange={(e) => setOrientation(e.target.value as Orientation)} className="rounded-lg border border-white/10 bg-[#1c1f27] px-2 py-1 text-neutral-200 outline-none">
+            <option value="all">Orientação</option>
+            <option value="landscape">Horizontais</option>
+            <option value="portrait">Verticais</option>
+            <option value="square">Quadradas</option>
+          </select>
+
+          <select value={minRating} onChange={(e) => setMinRating(Number(e.target.value))} className="rounded-lg border border-white/10 bg-[#1c1f27] px-2 py-1 text-neutral-200 outline-none">
             <option value={0}>Qualquer ★</option>
             {[1, 2, 3, 4, 5].map((r) => (
               <option key={r} value={r}>
@@ -357,19 +311,34 @@ export function Tray({ onAutoBuild }: { onAutoBuild: () => void }) {
               </option>
             ))}
           </select>
-          <select value={sort} onChange={(e) => setSort(e.target.value as Sort)} className="rounded bg-neutral-800 px-1.5 py-1">
+
+          <select value={sort} onChange={(e) => setSort(e.target.value as Sort)} className="rounded-lg border border-white/10 bg-[#1c1f27] px-2 py-1 text-neutral-200 outline-none">
             <option value="date">Data</option>
             <option value="name">Nome</option>
-            <option value="rating">Rating</option>
+            <option value="rating">Estrelas</option>
           </select>
-          <input type="range" min={64} max={256} value={zoom} onChange={(e) => setZoom(Number(e.target.value))} className="w-20 accent-amber-500" title="Tamanho das miniaturas" />
-          {selection.length ? <span className="text-neutral-300">{selection.length} sel. · 0–5 = rating · arraste para o spread</span> : null}
+
+          <input
+            type="range"
+            min={68}
+            max={220}
+            value={zoom}
+            onChange={(e) => setZoom(Number(e.target.value))}
+            className="w-20 accent-amber-500"
+            title="Tamanho das miniaturas"
+          />
         </div>
       </div>
+
+      {/* Virtualized image grid */}
       <div className="min-h-0 flex-1">
         {list.length === 0 ? (
-          <div className="flex h-full items-center justify-center text-sm text-neutral-500">
-            {Object.keys(images).length ? 'Nenhuma foto com estes filtros.' : 'Importe fotos (JPEG/PNG/WebP) para começar.'}
+          <div className="flex h-full flex-col items-center justify-center gap-1 text-sm text-neutral-500">
+            <span>
+              {Object.keys(images).length
+                ? 'Nenhuma foto corresponde aos filtros.'
+                : 'Arraste fotos ou uma pasta do Windows Explorer para cá, ou clique em "Importar Fotos".'}
+            </span>
           </div>
         ) : (
           <VirtuosoGrid
@@ -377,7 +346,7 @@ export function Tray({ onAutoBuild }: { onAutoBuild: () => void }) {
             style={{ height: '100%' }}
             data={list}
             listClassName="flex flex-wrap gap-1.5 p-2"
-            computeItemKey={(_i, img) => img.id}
+            computeItemKey={(_i, img) => `${img.id}:${img.previewVersion}`}
             itemContent={(_i, img) => {
               const used = usage.get(img.id);
               const selected = selection.includes(img.id);
@@ -392,43 +361,80 @@ export function Tray({ onAutoBuild }: { onAutoBuild: () => void }) {
                   }}
                   onClick={(e) => onItemClick(img.id, e)}
                   onDoubleClick={() => addToCurrent([img.id])}
-                  title={`${img.path}\n${img.exif.captureTime?.replace('T', ' ') ?? ''}${img.moment ? ` · ${img.moment}` : ''}\n${img.widthPx}×${img.heightPx}px · ★${img.rating}${
-                    used ? `\nUsada em: ${used.map(canvasLabel).join(', ')}` : ''
-                  }${img.credit ? `\n${img.credit}` : ''}`}
-                  className={`group relative cursor-grab overflow-hidden rounded bg-neutral-800 ${selected ? 'ring-2 ring-amber-400' : ''}`}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (!selected) st().set({ traySelection: [img.id], trayAnchor: img.id });
+                    onOpenContextMenu({ x: e.clientX, y: e.clientY, image: img });
+                  }}
+                  title={`${img.fileName} (${img.widthPx}×${img.heightPx} px)\nClique direito: Abrir no Photoshop · Espaço: Ampliar · Duplo-clique: Adicionar à lâmina`}
+                  className={`group relative cursor-grab overflow-hidden rounded-lg bg-[#1c1f27] transition ${
+                    selected ? 'ring-2 ring-amber-400 shadow-[0_0_12px_rgba(245,158,11,0.25)]' : 'ring-1 ring-white/5 hover:ring-white/30'
+                  } ${img.status === 'missing' ? 'ring-2 ring-red-500' : ''}`}
                   style={{ width: zoom, height: zoom }}
                 >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={imageSrc(img, 0)}
                     alt=""
                     loading="lazy"
                     decoding="async"
                     draggable={false}
-                    onLoad={(e) => {
-                      if (img.source.kind === 'upload') {
-                        healServerPreviewFromElement(img.fingerprint, e.currentTarget);
-                      }
-                    }}
-                    className="h-full w-full object-contain"
+                    className="h-full w-full object-contain p-0.5"
                   />
-                  {used ? <div className="pointer-events-none absolute inset-0 bg-neutral-950/60" /> : null}
+
+                  {used ? <div className="pointer-events-none absolute inset-0 bg-neutral-950/55" /> : null}
                   {used ? (
-                    <span className="absolute bottom-1 right-1 rounded bg-emerald-600 px-1 text-[10px] font-bold text-white">✓{used.length > 1 ? used.length : ''}</span>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        st().setCurrent(used[0]);
+                        st().toast(`Indo para ${canvasLabel(used[0])}`, 'info');
+                      }}
+                      title={`Usada em: ${used.map(canvasLabel).join(', ')} (clique para ir)`}
+                      className="absolute bottom-1 right-1 rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white shadow hover:bg-emerald-500"
+                    >
+                      ✓{used.length > 1 ? used.length : ''}
+                    </button>
                   ) : null}
+
+                  {hasPhotoAdjustments(img.adjustments) ? (
+                    <span
+                      className="pointer-events-none absolute right-6 top-1 flex items-center rounded bg-amber-500/90 px-1 py-0.5 text-[9px] font-bold text-neutral-950 shadow"
+                      title="Foto com ajuste fino de luz/cor"
+                    >
+                      <SlidersHorizontal className="h-2.5 w-2.5" />
+                    </span>
+                  ) : null}
+
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
                       st().commit(img.isFavorite ? 'Desfavoritar' : 'Favoritar', (d) => void (d.images[img.id].isFavorite = !d.images[img.id].isFavorite));
                     }}
-                    className={`absolute right-1 top-1 text-sm drop-shadow ${img.isFavorite ? 'text-rose-500' : 'text-white/70 opacity-0 group-hover:opacity-100'}`}
+                    className={`absolute right-1 top-1 text-sm drop-shadow ${
+                      img.isFavorite ? 'text-rose-500' : 'text-white/70 opacity-0 group-hover:opacity-100'
+                    }`}
+                    title="Favoritar"
                   >
                     ♥
                   </button>
+
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenLightbox(img);
+                    }}
+                    className="absolute left-1 top-1 hidden rounded bg-black/70 px-1 py-0.5 text-[9px] text-neutral-200 group-hover:block"
+                    title="Ampliar (Espaço)"
+                  >
+                    ⤢
+                  </button>
+
                   {img.rating ? (
-                    <span className="absolute bottom-1 left-1 rounded bg-black/60 px-1 text-[10px] text-amber-300">{'★'.repeat(img.rating)}</span>
+                    <span className="absolute bottom-1 left-1 rounded bg-black/70 px-1 text-[10px] text-amber-300">
+                      {'★'.repeat(img.rating)}
+                    </span>
                   ) : null}
-                  {img.faces?.length ? <span className="absolute left-1 top-1 rounded bg-black/60 px-1 text-[9px] text-yellow-200">☺{img.faces.length}</span> : null}
                 </div>
               );
             }}

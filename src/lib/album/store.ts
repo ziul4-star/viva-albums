@@ -1,9 +1,7 @@
-'use client';
-// Editor state: Zustand + Immer patches (undo/redo) — §3 "Command" and §4.4 of the doc.
 import { createContext, useContext } from 'react';
 import { createStore, useStore, type StoreApi } from 'zustand';
 import { applyPatches, enablePatches, produce, produceWithPatches, type Patch } from 'immer';
-import type { AlbumSpec, ProofSessionView, Project, Spread } from './types';
+import type { PhotoAdjustments, Project, Spread } from './types';
 import type { LayoutCandidate } from './layout';
 import { geometryFor } from './geometry';
 import { applyCandidate, candidatesFor } from './ops';
@@ -11,6 +9,7 @@ import { applyCandidate, candidatesFor } from './ops';
 enablePatches();
 
 export type Recipe = (draft: Project) => void;
+export type ViewMode = 'editor' | 'storyboard' | 'present';
 
 export interface Command {
   label: string;
@@ -30,10 +29,7 @@ export interface CyclingState {
 }
 
 export interface Overlays {
-  bleed: boolean;
-  safe: boolean;
   fold: boolean;
-  faces: boolean;
   diag: boolean;
 }
 
@@ -43,23 +39,33 @@ export interface Toast {
   tone: 'info' | 'warn' | 'error' | 'ok';
 }
 
+export interface CutFrameSource {
+  spreadId: string;
+  frameId: string;
+  imageId: string;
+}
+
 export interface EditorState {
   project: Project;
-  labs: AlbumSpec[];
-  current: number; // -1 = cover
+  current: number; // 0..spreads.length-1
+  viewMode: ViewMode;
   selectedFrameId: string | null;
+  cutFrameSource: CutFrameSource | null;
   traySelection: string[];
   trayAnchor: string | null;
+  lightboxImageId: string | null;
+  templatesOpen: boolean;
+  adjustOpen: boolean;
+  copiedAdjustments: PhotoAdjustments | null;
+  bypassAdjustImageId: string | null;
   undoStack: Command[];
   redoStack: Command[];
   cycling: CyclingState | null;
   transientBefore: Project | null;
   overlays: Overlays;
-  tool: 'select' | 'pan';
   saveState: 'saved' | 'dirty' | 'saving' | 'error';
   version: number;
   toasts: Toast[];
-  proof: ProofSessionView | null;
 
   commit: (label: string, recipe: Recipe, coalesceKey?: string) => void;
   undo: () => void;
@@ -68,6 +74,7 @@ export interface EditorState {
   updateTransient: (recipe: Recipe) => void;
   endTransient: (label: string | null, finalRecipe?: Recipe) => void;
   cycle: (dir: 1 | -1) => void;
+  selectCandidateIndex: (index: number) => void;
   confirmCycling: () => void;
   cancelCycling: () => void;
   setCurrent: (i: number) => void;
@@ -79,15 +86,16 @@ const MAX_UNDO = 200;
 let toastSeq = 1;
 
 export function findSpread(p: Project, id: string): Spread | undefined {
-  return p.cover.id === id ? p.cover : p.spreads.find((s) => s.id === id);
+  return p.spreads.find((s) => s.id === id);
 }
 
 export function currentSpread(st: Pick<EditorState, 'project' | 'current'>): Spread | undefined {
-  if (st.current < 0) return st.project.cover;
-  return st.project.spreads[Math.min(st.current, st.project.spreads.length - 1)];
+  if (!st.project.spreads.length) return undefined;
+  const idx = Math.max(0, Math.min(st.current, st.project.spreads.length - 1));
+  return st.project.spreads[idx];
 }
 
-export function createEditorStore(project: Project, labs: AlbumSpec[]): StoreApi<EditorState> {
+export function createEditorStore(project: Project): StoreApi<EditorState> {
   return createStore<EditorState>()((set, get) => {
     const pushCommand = (cmd: Omit<Command, 'timestamp' | 'at'>, next: Project, coalesce = false) => {
       const st = get();
@@ -97,7 +105,12 @@ export function createEditorStore(project: Project, labs: AlbumSpec[]): StoreApi
       if (coalesce && last && cmd.coalesceKey && last.coalesceKey === cmd.coalesceKey && now - last.at < 800) {
         undoStack = [
           ...st.undoStack.slice(0, -1),
-          { ...last, patches: [...last.patches, ...cmd.patches], inversePatches: [...cmd.inversePatches, ...last.inversePatches], at: now },
+          {
+            ...last,
+            patches: [...last.patches, ...cmd.patches],
+            inversePatches: [...cmd.inversePatches, ...last.inversePatches],
+            at: now,
+          },
         ];
       } else {
         undoStack = [...st.undoStack, { ...cmd, timestamp: new Date(now).toISOString(), at: now }].slice(-MAX_UNDO);
@@ -107,21 +120,25 @@ export function createEditorStore(project: Project, labs: AlbumSpec[]): StoreApi
 
     return {
       project,
-      labs,
-      current: project.spreads.length ? 0 : -1,
+      current: 0,
+      viewMode: 'editor',
       selectedFrameId: null,
+      cutFrameSource: null,
       traySelection: [],
       trayAnchor: null,
+      lightboxImageId: null,
+      templatesOpen: false,
+      adjustOpen: false,
+      copiedAdjustments: null,
+      bypassAdjustImageId: null,
       undoStack: [],
       redoStack: [],
       cycling: null,
       transientBefore: null,
-      overlays: { bleed: false, safe: false, fold: true, faces: false, diag: false },
-      tool: 'select',
-      saveState: 'saved',
+      overlays: { fold: true, diag: false },
+      saveState: project.filePath ? 'saved' : 'dirty',
       version: 0,
       toasts: [],
-      proof: null,
 
       commit: (label, recipe, coalesceKey) => {
         if (get().cycling) get().confirmCycling();
@@ -143,11 +160,13 @@ export function createEditorStore(project: Project, labs: AlbumSpec[]): StoreApi
           saveState: 'dirty',
           version: st.version + 1,
           selectedFrameId: null,
+          cutFrameSource: null,
         });
         get().toast(`Desfeito: ${cmd.label}`);
       },
 
       redo: () => {
+        if (get().cycling) get().cancelCycling();
         const st = get();
         const cmd = st.redoStack[st.redoStack.length - 1];
         if (!cmd) return;
@@ -157,6 +176,8 @@ export function createEditorStore(project: Project, labs: AlbumSpec[]): StoreApi
           undoStack: [...st.undoStack, cmd],
           saveState: 'dirty',
           version: st.version + 1,
+          selectedFrameId: null,
+          cutFrameSource: null,
         });
         get().toast(`Refeito: ${cmd.label}`);
       },
@@ -189,13 +210,13 @@ export function createEditorStore(project: Project, labs: AlbumSpec[]): StoreApi
         const spread = currentSpread(st);
         if (!spread || spread.frames.length === 0) return;
         if (spread.layout.locked) {
-          get().toast('Spread travado (L para destravar).', 'warn');
+          get().toast('Lâmina travada (tecla L para destravar).', 'warn');
           return;
         }
         let cyc = st.cycling;
         if (!cyc || cyc.spreadId !== spread.id) {
           if (cyc) get().confirmCycling();
-          const res = candidatesFor(get().project, spread);
+          const res = candidatesFor(get().project, spread, 20);
           if (res.candidates.length < 2) {
             get().toast('Só existe 1 layout válido para estas fotos.', 'info');
             return;
@@ -215,9 +236,27 @@ export function createEditorStore(project: Project, labs: AlbumSpec[]): StoreApi
         const c = cyc;
         get().updateTransient((d) => {
           const s = findSpread(d, c.spreadId);
-          if (s) applyCandidate(d, s, cand, c.imageIds, geometryFor(d, s), { index, relaxed: c.relaxed });
+          if (s) applyCandidate(d, s, cand, c.imageIds, geometryFor(d), { index, relaxed: c.relaxed });
         });
         set({ cycling: { ...c, index } });
+      },
+
+      selectCandidateIndex: (index) => {
+        const st = get();
+        const spread = currentSpread(st);
+        if (!spread || spread.frames.length === 0) return;
+        if (spread.layout.locked) {
+          get().toast('Lâmina travada (tecla L para destravar).', 'warn');
+          return;
+        }
+        const res = candidatesFor(st.project, spread, 20);
+        const cand = res.candidates[index];
+        if (!cand) return;
+        if (st.cycling) get().cancelCycling();
+        get().commit('Escolher template de layout', (d) => {
+          const s = findSpread(d, spread.id);
+          if (s) applyCandidate(d, s, cand, res.imageIds, geometryFor(d), { index, relaxed: res.relaxed });
+        });
       },
 
       confirmCycling: () => {
@@ -231,7 +270,7 @@ export function createEditorStore(project: Project, labs: AlbumSpec[]): StoreApi
         }
         get().endTransient('Trocar variação de layout', (d) => {
           const s = findSpread(d, cyc.spreadId);
-          if (s) applyCandidate(d, s, cand, cyc.imageIds, geometryFor(d, s), { index: cyc.index, relaxed: cyc.relaxed });
+          if (s) applyCandidate(d, s, cand, cyc.imageIds, geometryFor(d), { index: cyc.index, relaxed: cyc.relaxed });
         });
       },
 
@@ -243,11 +282,19 @@ export function createEditorStore(project: Project, labs: AlbumSpec[]): StoreApi
 
       setCurrent: (i) => {
         if (get().cycling) get().confirmCycling();
-        const max = get().project.spreads.length - 1;
-        set({ current: Math.max(-1, Math.min(i, max)), selectedFrameId: null });
+        const max = Math.max(0, get().project.spreads.length - 1);
+        set({ current: Math.max(0, Math.min(i, max)), selectedFrameId: null });
       },
 
-      set: (patch) => set(patch),
+      set: (patch) => {
+        const nextPatch: Partial<EditorState> = { ...patch };
+        if (nextPatch.adjustOpen === true && nextPatch.templatesOpen === undefined) {
+          nextPatch.templatesOpen = false;
+        } else if (nextPatch.templatesOpen === true && nextPatch.adjustOpen === undefined) {
+          nextPatch.adjustOpen = false;
+        }
+        set(nextPatch);
+      },
 
       toast: (text, tone = 'info') => {
         const id = toastSeq++;

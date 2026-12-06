@@ -1,480 +1,567 @@
-'use client';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { StoreApi } from 'zustand';
-import { SpreadView } from '@/components/SpreadView';
-import { useEd, useEditorStore, type EditorState } from '@/lib/album/store';
-import { autoBuild, type AutoBuildResult } from '@/lib/album/autobuild';
-import { autoCover, reresolveCover } from '@/lib/album/ops';
-import { exportSizes, geometryFor, slugAlbum, totalPages } from '@/lib/album/geometry';
-import { blockingIssues, buildManifest, validateProject, type ManifestFile } from '@/lib/album/validate';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
-  buildExportReadme,
-  buildZipArchive,
-  checkMissingProjectImages,
-  renderManifestFileToJpeg,
-  resolveExportCanvasDimensions,
-  type ExportResolutionMode,
-} from '@/lib/album/export';
-import { relinkProjectFiles } from '@/components/editor/Tray';
-import type { ImageAsset, ProofSessionView } from '@/lib/album/types';
+  AlertTriangle,
+  CheckCircle2,
+  FileImage,
+  FolderOpen,
+  Gauge,
+  HardDrive,
+  Sparkles,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { SpreadView } from '@/components/SpreadView';
+import { useEd, useEditorStore } from '@/lib/album/store';
+import type { AutoBuildMode, AutoBuildResult } from '@/lib/album/autobuild';
+import { runAutoBuildAsync } from '@/lib/album/workerClient';
+import { exportSizes, geometryFor, totalPages } from '@/lib/album/geometry';
+import { blockingIssues, buildManifest, validateProject } from '@/lib/album/validate';
+import type { ExportFormat } from '@/lib/album/types';
+import { getDesktop } from '@/lib/electronApi';
+import { usePrefs } from '@/lib/prefsStore';
 
-function Modal({ title, onClose, children, footer }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode }) {
+function Modal({
+  title,
+  subtitle,
+  icon,
+  onClose,
+  children,
+  footer,
+}: {
+  title: string;
+  subtitle?: string;
+  icon?: ReactNode;
+  onClose: () => void;
+  children: ReactNode;
+  footer?: ReactNode;
+}) {
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={onClose}>
-      <div className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-neutral-700 bg-neutral-900 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between border-b border-neutral-800 px-5 py-3">
-          <h2 className="text-base font-semibold">{title}</h2>
-          <button onClick={onClose} className="rounded px-2 py-1 text-neutral-400 hover:bg-neutral-800 hover:text-white">
-            ✕
+    <div
+      className="animate-studio-fade fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+      onClick={onClose}
+    >
+      <div
+        className="animate-studio-modal flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17191f] text-neutral-100 shadow-[0_24px_80px_rgba(0,0,0,0.85)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b border-white/[0.08] bg-[#1a1d24] px-6 py-4">
+          <div className="flex items-center gap-3">
+            {icon ? (
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/15 text-amber-400">
+                {icon}
+              </div>
+            ) : null}
+            <div>
+              <h2 className="text-sm font-bold text-white">{title}</h2>
+              {subtitle ? <p className="text-[11px] text-neutral-400">{subtitle}</p> : null}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-neutral-400 transition hover:bg-white/[0.08] hover:text-white"
+            title="Fechar"
+          >
+            <X className="h-4 w-4" />
           </button>
         </div>
-        <div className="min-h-0 flex-1 overflow-auto px-5 py-4">{children}</div>
-        {footer ? <div className="flex items-center justify-end gap-2 border-t border-neutral-800 px-5 py-3">{footer}</div> : null}
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">{children}</div>
+        {footer ? (
+          <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-white/[0.08] bg-[#14161b] px-6 py-3.5">
+            {footer}
+          </div>
+        ) : null}
       </div>
     </div>
   );
 }
 
-const btn = 'rounded-md px-3 py-1.5 text-sm font-semibold disabled:opacity-40';
+const btn = 'rounded-lg px-4 py-2 text-xs font-semibold transition disabled:opacity-40';
 
-// ------------------------------------------------------------------ Auto Build (Fluxo C)
+// ------------------------------------------------------------------ Auto Build Modal
 
 export function AutoBuildModal({ onClose }: { onClose: () => void }) {
   const project = useEd((s) => s.project);
   const store = useEditorStore();
   const spec = project.albumSpec;
-  const step = Math.max(2, spec.pages.step);
-  const clampPages = (p: number) => Math.min(spec.pages.max, Math.max(spec.pages.min, Math.round(p / step) * step));
-  const [pages, setPages] = useState(() => clampPages(project.spreads.length ? project.spreads.length * 2 : Math.min(24, spec.pages.max)));
+
+  const [mode, setMode] = useState<AutoBuildMode>('preset_default');
   const [onlyFavs, setOnlyFavs] = useState(false);
-  const [minRating, setMinRating] = useState(4);
-  const [density, setDensity] = useState(3.5);
+  const [minRating, setMinRating] = useState(0);
   const [result, setResult] = useState<AutoBuildResult | null>(null);
   const [running, setRunning] = useState(false);
   const [ms, setMs] = useState(0);
+
+  const g = useMemo(() => geometryFor(project), [project]);
   const locked = project.spreads.filter((s) => s.layout.locked).length;
 
-  const run = () => {
+  const effectiveRule =
+    spec.autoBuildRule ?? (spec.id === 'preset_30x30' ? 'alternating_1_2' : 'two_per_spread');
+  const defaultRuleLabel =
+    effectiveRule === 'alternating_1_2'
+      ? `Ciclo ${spec.id === 'preset_30x30' ? '30×30' : spec.name}: 1 em cada página → 2 de um lado + 1 do outro (sobra 1 vira panorâmica)`
+      : effectiveRule === 'one_per_spread'
+        ? `Padrão ${spec.name}: 1 foto panorâmica por lâmina inteira`
+        : `Padrão ${spec.name}: 1 foto em cada página (2 por lâmina) · se sobrar 1, vira panorâmica`;
+
+  const run = async () => {
     setRunning(true);
-    setTimeout(() => {
-      const t0 = performance.now();
-      const r = autoBuild(project, { targetSpreads: pages / 2, onlyFavorites: onlyFavs, minRating, density });
+    const t0 = performance.now();
+    try {
+      const r = await runAutoBuildAsync(project, { mode, onlyFavorites: onlyFavs, minRating });
       setMs(Math.round(performance.now() - t0));
       setResult(r);
+    } finally {
       setRunning(false);
-    }, 30);
+    }
   };
+
+  useEffect(() => {
+    void run();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const apply = () => {
     if (!result) return;
     const spreads = result.spreads;
     const st = store.getState();
-    st.commit('Auto Build', (d) => {
+    st.commit('Montar álbum automaticamente', (d) => {
       d.spreads = spreads;
-      if (d.cover.frames.length === 0) autoCover(d);
-      else reresolveCover(d);
     });
     st.setCurrent(0);
-    st.toast(`Auto Build aplicado: ${spreads.length} spreads (${spreads.length * 2} páginas).`, 'ok');
+    st.toast(`Álbum montado: ${spreads.length} lâminas (${spreads.length * 2} páginas).`, 'ok');
     onClose();
   };
 
   return (
     <Modal
-      title="✦ Auto Build — montar o álbum a partir do ensaio"
+      title={`Montar Álbum Automaticamente — Tamanho ${spec.name}`}
+      subtitle="Distribui as fotografias em sequência cronológica com enquadramento inteligente"
+      icon={<Wand2 className="h-4 w-4" />}
       onClose={onClose}
       footer={
         <>
-          {result ? <span className="mr-auto text-xs text-neutral-400">Aplicar substitui os spreads não travados (1 passo de desfazer).</span> : null}
-          <button className={`${btn} bg-neutral-700 hover:bg-neutral-600`} onClick={onClose}>
-            {result ? 'Descartar' : 'Cancelar'}
+          {locked ? (
+            <span className="mr-auto text-xs text-sky-300">
+              {locked} lâmina(s) travada(s) serão mantidas intactas.
+            </span>
+          ) : (
+            <span className="mr-auto text-xs text-neutral-400">
+              Aplicar gera 1 passo único de desfazer (Ctrl+Z).
+            </span>
+          )}
+          <button
+            type="button"
+            className={`${btn} border border-white/10 bg-[#1e2129] text-neutral-200 hover:bg-[#262a34] hover:text-white`}
+            onClick={onClose}
+          >
+            Cancelar
           </button>
-          <button className={`${btn} bg-violet-600 text-white hover:bg-violet-500`} onClick={run} disabled={running}>
-            {running ? 'Gerando…' : result ? 'Gerar de novo' : 'Gerar prévia'}
+          <button
+            type="button"
+            className={`${btn} border border-violet-500/30 bg-violet-600/90 text-white hover:bg-violet-500`}
+            onClick={() => void run()}
+            disabled={running}
+          >
+            {running ? 'Calculando…' : 'Recalcular Prévia'}
           </button>
-          {result ? (
-            <button className={`${btn} bg-amber-500 text-neutral-950 hover:bg-amber-400`} onClick={apply}>
-              Aplicar
-            </button>
-          ) : null}
+          <button
+            type="button"
+            className={`${btn} bg-amber-500 font-bold text-neutral-950 shadow-[0_2px_12px_rgba(245,158,11,0.28)] hover:bg-amber-400`}
+            onClick={apply}
+            disabled={!result || running}
+          >
+            Aplicar ({result?.spreads.length ?? 0} lâminas)
+          </button>
         </>
       }
     >
-      <div className="grid gap-5 md:grid-cols-3">
-        <label className="text-sm">
-          <div className="mb-1 flex justify-between text-neutral-300">
-            <span>Páginas</span>
-            <b className="tabular-nums text-white">
-              {pages} ({pages / 2} spreads)
-            </b>
-          </div>
-          <input type="range" className="w-full accent-violet-500" min={spec.pages.min} max={spec.pages.max} step={step} value={pages} onChange={(e) => setPages(Number(e.target.value))} />
-          <div className="mt-1 text-[11px] text-neutral-500">
-            Perfil: {spec.pages.min}–{spec.pages.max}, múltiplos de {spec.pages.step}
-            {locked ? ` · ${locked} spread(s) travado(s) mantidos` : ''}
-          </div>
-        </label>
-        <label className="text-sm">
-          <div className="mb-1 flex justify-between text-neutral-300">
-            <span>Densidade (fotos por spread)</span>
-            <b className="tabular-nums text-white">{density.toFixed(1)}</b>
-          </div>
-          <input type="range" className="w-full accent-violet-500" min={1.5} max={6} step={0.5} value={density} onChange={(e) => setDensity(Number(e.target.value))} />
-          <div className="mt-1 flex justify-between text-[11px] text-neutral-500">
-            <span>pouco</span>
-            <span>muito</span>
-          </div>
-        </label>
-        <div className="text-sm text-neutral-300">
-          <label className="flex items-center gap-2">
-            <input type="checkbox" className="accent-violet-500" checked={onlyFavs} onChange={(e) => setOnlyFavs(e.target.checked)} />
-            Só favoritas ou rating ≥
-            <select value={minRating} onChange={(e) => setMinRating(Number(e.target.value))} className="rounded bg-neutral-800 px-1">
+      <div className="grid gap-4 rounded-xl border border-white/[0.08] bg-[#1e2129] p-4 md:grid-cols-2">
+        <div>
+          <label className="block text-xs font-semibold text-neutral-200">Regra de Distribuição</label>
+          <select
+            value={mode}
+            onChange={(e) => setMode(e.target.value as AutoBuildMode)}
+            className="mt-1.5 w-full rounded-lg border border-white/10 bg-[#13151a] px-3 py-2 text-xs text-white outline-none transition focus:border-amber-500"
+          >
+            <option value="preset_default">{defaultRuleLabel}</option>
+            <option value="two_per_spread">1 foto em cada página (2 por lâmina + sobra panorâmica)</option>
+            <option value="one_per_spread">1 foto panorâmica por lâmina inteira</option>
+          </select>
+          <p className="mt-2 text-[11px] leading-relaxed text-neutral-400">{defaultRuleLabel}</p>
+        </div>
+
+        <div className="flex flex-col justify-center gap-3 rounded-lg border border-white/[0.06] bg-[#15171d] px-4 py-3 text-xs text-neutral-200">
+          <label className="flex cursor-pointer items-center gap-2.5">
+            <input
+              type="checkbox"
+              className="h-3.5 w-3.5 accent-amber-500"
+              checked={onlyFavs}
+              onChange={(e) => setOnlyFavs(e.target.checked)}
+            />
+            <span>Usar somente fotos favoritas (♥)</span>
+          </label>
+          <label className="flex items-center justify-between gap-3">
+            <span className="text-neutral-300">Classificação mínima:</span>
+            <select
+              value={minRating}
+              onChange={(e) => setMinRating(Number(e.target.value))}
+              className="rounded-lg border border-white/10 bg-[#1e2129] px-2.5 py-1.5 text-xs text-white outline-none focus:border-amber-500"
+            >
+              <option value={0}>Todas as fotos</option>
               {[1, 2, 3, 4, 5].map((r) => (
                 <option key={r} value={r}>
-                  {r}★
+                  ★ ≥ {r}
                 </option>
               ))}
             </select>
           </label>
-          <p className="mt-2 text-[11px] leading-snug text-neutral-500">
-            Pipeline (§4.1 v2): momentos por intervalo de tempo → seleção por capacidade → heroes (≤ 25%) → alocação exata com limites → candidatos (§4.2) → score (§4.3).
-          </p>
         </div>
       </div>
 
       {result ? (
-        <>
-          <div className="mt-5 flex flex-wrap gap-x-5 gap-y-1 rounded-lg bg-neutral-800/60 px-4 py-2 text-xs text-neutral-300">
-            <span>{result.report.pool} fotos no pool</span>
-            <span>{result.report.moments} momentos</span>
-            <span>{result.report.selected} selecionadas</span>
-            <span>{result.report.heroes} heroes</span>
-            <span>{result.report.newSpreads} spreads novos</span>
-            {result.report.lockedKept ? <span>{result.report.lockedKept} travados</span> : null}
-            <span className="text-neutral-500">{ms} ms</span>
+        <div className="mt-4">
+          <div className="flex flex-wrap items-center gap-4 rounded-xl border border-white/[0.07] bg-[#13151a] px-4 py-2.5 text-xs text-neutral-300">
+            <span className="flex items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+              <strong className="text-white">{result.report.pool}</strong> fotos selecionadas
+            </span>
+            <span className="text-neutral-600">·</span>
+            <span>
+              <strong className="text-white">{result.report.newSpreads}</strong> lâminas novas ({result.report.newSpreads * 2}{' '}
+              páginas)
+            </span>
+            <span className="text-neutral-600">·</span>
+            <span>
+              <strong className="text-white">{result.report.panoramics}</strong> panorâmica(s)
+            </span>
+            <span className="ml-auto font-mono text-[11px] text-neutral-500">{ms} ms</span>
           </div>
+
           {result.report.warnings.map((w) => (
-            <div key={w} className="mt-2 rounded bg-amber-900/40 px-3 py-1.5 text-xs text-amber-200">
+            <div
+              key={w}
+              className="mt-2.5 rounded-lg border border-amber-500/30 bg-amber-950/40 px-3.5 py-2 text-xs text-amber-200"
+            >
               {w}
             </div>
           ))}
-          <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-3">
+
+          <div className="mt-4 grid grid-cols-2 gap-3.5 lg:grid-cols-3">
             {result.spreads.map((s, i) => (
-              <div key={s.id}>
-                <SpreadView spread={s} geometry={geometryFor(project, s)} images={project.images} background={project.settings.background.color} level={0} className="shadow" />
-                <div className="mt-1 text-[11px] text-neutral-500">
-                  Spread {i + 1} · {s.frames.length} foto(s){s.layout.locked ? ' · 🔒' : ''}
+              <div
+                key={s.id}
+                className="rounded-xl border border-white/[0.08] bg-[#1e2129] p-2.5 transition hover:border-white/20"
+              >
+                <div className="rounded-lg bg-[#111215] p-1.5">
+                  <SpreadView
+                    spread={s}
+                    geometry={g}
+                    images={project.images}
+                    background={project.settings.background.color}
+                    frameBorderMM={project.settings.frameBorderMM}
+                    frameBorderColor={project.settings.frameBorderColor}
+                    panoramicFullBleed={project.settings.panoramicFullBleed}
+                    level={0}
+                    className="shadow-md"
+                  />
+                </div>
+                <div className="mt-2 flex items-center justify-between px-0.5 text-[11px] text-neutral-400">
+                  <span className="font-medium text-neutral-200">
+                    Lâmina {i + 1} <span className="text-neutral-500">(págs. {i * 2 + 1}–{i * 2 + 2})</span>
+                  </span>
+                  <span className="rounded bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-neutral-300">
+                    {s.frames.length} foto(s){s.frames.length === 1 ? ' · Panorâmica' : ''}
+                  </span>
                 </div>
               </div>
             ))}
           </div>
-        </>
+        </div>
       ) : null}
     </Modal>
   );
 }
 
-// ------------------------------------------------------------------ Export (Fluxo D)
+// ------------------------------------------------------------------ Export Modal
 
-function download(name: string, data: string | Blob | Uint8Array, mime = 'application/json') {
-  let blob: Blob;
-  if (data instanceof Blob) {
-    blob = data;
-  } else if (typeof data === 'string') {
-    blob = new Blob([data], { type: mime });
-  } else {
-    const copy = new Uint8Array(data.byteLength);
-    copy.set(data);
-    blob = new Blob([copy.buffer], { type: mime });
-  }
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+const JPEG_PRESETS = [
+  { quality: 80, label: '80% Prova Leve', desc: 'Arquivos leves para aprovação' },
+  { quality: 92, label: '92% Impressão Lab', desc: 'Recomendado · equilíbrio ideal' },
+  { quality: 100, label: '100% Máxima (4:4:4)', desc: 'Sem subamostragem de cor' },
+] as const;
+
+function formatMbPt(mb: number): string {
+  return mb >= 100 ? `${Math.round(mb)} MB` : `${mb.toFixed(1).replace('.', ',')} MB`;
+}
+
+function clampJpegQuality(q: number): number {
+  if (!Number.isFinite(q)) return 92;
+  return Math.min(100, Math.max(60, Math.round(q)));
 }
 
 export function ExportModal({ onClose }: { onClose: () => void }) {
   const project = useEd((s) => s.project);
   const store = useEditorStore();
-  const [resMode, setResMode] = useState<ExportResolutionMode>('print');
-  const [hashes, setHashes] = useState<Record<string, string>>({});
-  const [missingAssets, setMissingAssets] = useState<ImageAsset[]>([]);
-  const [relinkBusy, setRelinkBusy] = useState<{ done: number; total: number } | null>(null);
-  const relinkInputRef = useRef<HTMLInputElement>(null);
+  const spec = project.albumSpec;
+  const sizes = exportSizes(project);
+
+  const [format, setFormat] = useState<ExportFormat>('jpeg');
+  const [jpegQuality, setJpegQuality] = useState<number>(() =>
+    clampJpegQuality(
+      usePrefs.getState().prefs?.defaultJpegQuality ?? project.albumSpec.export.jpegQuality ?? 92,
+    ),
+  );
+  const [outDir, setOutDir] = useState<string>(() => usePrefs.getState().prefs?.lastExportDir ?? '');
+  const [relinkBusy, setRelinkBusy] = useState(false);
   const [exportState, setExportState] = useState<{
     active: boolean;
     current: number;
     total: number;
-    label: string;
+    fileName: string;
     error: string | null;
-    doneMsg: string | null;
-  }>({ active: false, current: 0, total: 0, label: '', error: null, doneMsg: null });
-  const abortRef = useRef(false);
-
-  const hasUploadedPhotos = useMemo(
-    () => Object.values(project.images).some((img) => img.source.kind === 'upload'),
-    [project.images],
-  );
+    doneOutDir: string | null;
+    doneCount: number;
+  }>({ active: false, current: 0, total: 0, fileName: '', error: null, doneOutDir: null, doneCount: 0 });
 
   useEffect(() => {
-    let cancelled = false;
-    void checkMissingProjectImages(project).then((missing) => {
-      if (!cancelled) setMissingAssets(missing);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [project]);
-
-  const handleRelinkFiles = async (files: FileList | null) => {
-    if (!files || !files.length) return;
-    setRelinkBusy({ done: 0, total: files.length });
-    const allAssets = Object.values(project.images);
-    const count = await relinkProjectFiles(files, allAssets, (done, total) => setRelinkBusy({ done, total }));
-    setRelinkBusy(null);
-    const stillMissing = await checkMissingProjectImages(project);
-    setMissingAssets(stillMissing);
-    setExportState((prev) => ({
-      ...prev,
-      error: null,
-      doneMsg: `${count} foto(s) religada(s) em alta resolução.${stillMissing.length ? ` Restam ${stillMissing.length} ausente(s).` : ' Todas as imagens estão prontas para exportar!'}`,
-    }));
-  };
+    const hadPrefs = Boolean(usePrefs.getState().prefs);
+    void usePrefs
+      .getState()
+      .loadPrefs()
+      .then(() => {
+        const loaded = usePrefs.getState().prefs;
+        if (loaded?.lastExportDir) {
+          setOutDir((prev) => prev || loaded.lastExportDir || '');
+        }
+        if (!hadPrefs && typeof loaded?.defaultJpegQuality === 'number') {
+          setJpegQuality(clampJpegQuality(loaded.defaultJpegQuality));
+        }
+      });
+  }, []);
 
   const issues = useMemo(() => validateProject(project), [project]);
   const overrides = project.exportOverrides ?? [];
   const blocking = blockingIssues(issues, overrides);
-  const baseManifest = useMemo(() => buildManifest(project, issues), [project, issues]);
   const manifest = useMemo(
-    () => ({
-      ...baseManifest,
-      files: baseManifest.files.map((f) => ({
-        ...f,
-        px: resolveExportCanvasDimensions(f.px, resMode),
-        ...(hashes[f.name] ? { sha256: hashes[f.name] } : {}),
-      })),
-    }),
-    [baseManifest, resMode, hashes],
+    () => buildManifest(project, issues, format, format === 'jpeg' ? jpegQuality : undefined),
+    [project, issues, format, jpegQuality],
   );
-  const sizes = exportSizes(project);
-  const spec = project.albumSpec;
-  const counts = { error: issues.filter((i) => i.severity === 'error').length, warning: issues.filter((i) => i.severity === 'warning').length };
 
-  const goto = (spreadId?: string, frameId?: string) => {
+  const missingAssets = useMemo(
+    () => Object.values(project.images).filter((img) => img.status === 'missing'),
+    [project.images],
+  );
+
+  const counts = {
+    error: issues.filter((i) => i.severity === 'error').length,
+    warning: issues.filter((i) => i.severity === 'warning').length,
+  };
+
+  // Estimativa aproximada de tamanho em MB por lâmina e total do álbum
+  const sizeEstimate = useMemo(() => {
+    const mp = (sizes.spread.px[0] * sizes.spread.px[1]) / 1_000_000;
+    let perSpreadMB: number;
+    if (format === 'tiff') {
+      perSpreadMB = mp * 2.2;
+    } else if (jpegQuality >= 96) {
+      perSpreadMB = mp * (0.62 + 0.55 * ((jpegQuality - 96) / 4));
+    } else {
+      const t = Math.max(0, Math.min(1, (jpegQuality - 60) / 40));
+      perSpreadMB = mp * (0.11 + 0.42 * Math.pow(t, 1.55));
+    }
+    const totalMB = perSpreadMB * Math.max(1, project.spreads.length);
+    return { perSpreadMB, totalMB };
+  }, [sizes.spread.px, format, jpegQuality, project.spreads.length]);
+
+  const chromaLabel = jpegQuality >= 96 ? '4:4:4 sem perda de cor' : '4:2:0 otimizado';
+
+  const gotoSpread = (spreadId?: string, frameId?: string) => {
     if (!spreadId) return;
-    const idx = spreadId === project.cover.id ? -1 : project.spreads.findIndex((s) => s.id === spreadId);
-    const st = store.getState();
-    st.setCurrent(idx);
-    st.set({ selectedFrameId: frameId ?? null });
+    const idx = project.spreads.findIndex((s) => s.id === spreadId);
+    if (idx < 0) return;
+    store.getState().setCurrent(idx);
+    store.getState().set({ selectedFrameId: frameId ?? null });
     onClose();
   };
 
-  const handleDownloadSingleJpeg = async (file: ManifestFile) => {
-    if (exportState.active || blocking.length > 0) return;
-    abortRef.current = false;
-    setExportState({ active: true, current: 1, total: 1, label: `Renderizando ${file.name}…`, error: null, doneMsg: null });
+  const handleRelinkFolder = async () => {
+    setRelinkBusy(true);
     try {
-      const baseFile = baseManifest.files.find((x) => x.name === file.name) ?? file;
-      const rendered = await renderManifestFileToJpeg(project, baseFile, resMode);
-      setHashes((prev) => ({ ...prev, [file.name]: rendered.sha256 }));
-      download(rendered.name, rendered.blob, 'image/jpeg');
-      setExportState({
-        active: false,
-        current: 1,
-        total: 1,
-        label: '',
-        error: null,
-        doneMsg: `${rendered.name} (${rendered.px[0]}×${rendered.px[1]} px) exportado com sucesso.`,
-      });
-    } catch (e) {
-      setExportState({
-        active: false,
-        current: 0,
-        total: 0,
-        label: '',
-        error: e instanceof Error ? e.message : 'Falha ao renderizar JPEG.',
-        doneMsg: null,
-      });
+      const assets = Object.values(project.images);
+      const res = await getDesktop().relinkImagesFolder(assets);
+      if (res.relinked.length > 0) {
+        store.getState().commit('Religar fotos originais', (d) => {
+          for (const updated of res.relinked) {
+            if (d.images[updated.id]) d.images[updated.id] = updated;
+          }
+        });
+        void getDesktop().watchProjectFiles(Object.values(store.getState().project.images));
+      }
+      store.getState().toast(
+        `${res.relinked.length} arquivo(s) religado(s).${res.remainingMissing ? ` Restam ${res.remainingMissing} ausente(s).` : ''}`,
+        res.remainingMissing ? 'warn' : 'ok',
+      );
+    } finally {
+      setRelinkBusy(false);
     }
   };
 
-  const handleExportZip = async () => {
+  const handlePickFolder = async () => {
+    const dir = await getDesktop().pickExportFolder();
+    if (dir) setOutDir(dir);
+  };
+
+  const handleExport = async () => {
     if (exportState.active || blocking.length > 0) return;
-    abortRef.current = false;
-    const total = baseManifest.files.length;
-    setExportState({ active: true, current: 0, total, label: 'Iniciando renderização do álbum…', error: null, doneMsg: null });
+    let targetDir = outDir;
+    if (!targetDir) {
+      const picked = await getDesktop().pickExportFolder();
+      if (!picked) return;
+      targetDir = picked;
+      setOutDir(picked);
+    }
+
+    const desktop = getDesktop();
+    setExportState({
+      active: true,
+      current: 0,
+      total: project.spreads.length,
+      fileName: 'Iniciando renderização nativa…',
+      error: null,
+      doneOutDir: null,
+      doneCount: 0,
+    });
+
+    const unsub = desktop.onExportProgress((p) => {
+      setExportState((prev) => ({
+        ...prev,
+        active: true,
+        current: p.current,
+        total: p.total,
+        fileName: p.fileName,
+      }));
+    });
 
     try {
-      const zipEntries: { name: string; data: Uint8Array }[] = [];
-      const nextHashes: Record<string, string> = { ...hashes };
-      const updatedFiles: ManifestFile[] = [];
-
-      for (let i = 0; i < baseManifest.files.length; i++) {
-        if (abortRef.current) {
-          setExportState({ active: false, current: 0, total: 0, label: '', error: 'Exportação cancelada pelo usuário.', doneMsg: null });
-          return;
-        }
-        const f = baseManifest.files[i];
+      const res = await desktop.exportAlbum({
+        project,
+        outDir: targetDir,
+        format,
+        jpegQuality: format === 'jpeg' ? jpegQuality : undefined,
+        manifest,
+      });
+      if (res.ok && res.outDir) {
         setExportState({
-          active: true,
-          current: i + 1,
-          total,
-          label: `Renderizando ${i + 1}/${total} — ${f.name}…`,
+          active: false,
+          current: res.count ?? project.spreads.length,
+          total: project.spreads.length,
+          fileName: '',
           error: null,
-          doneMsg: null,
+          doneOutDir: res.outDir,
+          doneCount: res.count ?? project.spreads.length,
         });
-        // Yield to UI frame so progress bar updates smoothly
-        await new Promise((r) => setTimeout(r, 16));
-        const rendered = await renderManifestFileToJpeg(project, f, resMode);
-        nextHashes[f.name] = rendered.sha256;
-        zipEntries.push({ name: f.name, data: rendered.bytes });
-        updatedFiles.push({ ...f, px: rendered.px, sha256: rendered.sha256 });
+        store.getState().toast(`Exportação concluída (${res.count} arquivos a 300 DPI).`, 'ok');
+      } else {
+        setExportState({
+          active: false,
+          current: 0,
+          total: 0,
+          fileName: '',
+          error: res.error ?? 'Falha ao exportar.',
+          doneOutDir: null,
+          doneCount: 0,
+        });
       }
-
-      setHashes(nextHashes);
-      const finalManifest = {
-        ...baseManifest,
-        generatedAt: new Date().toISOString(),
-        files: updatedFiles,
-      };
-      const encoder = new TextEncoder();
-      zipEntries.push({
-        name: 'manifest.json',
-        data: encoder.encode(JSON.stringify(finalManifest, null, 2)),
-      });
-      zipEntries.push({
-        name: 'README.txt',
-        data: encoder.encode(buildExportReadme(project, finalManifest, resMode)),
-      });
-
-      const zipBytes = buildZipArchive(zipEntries);
-      const zipName = `${slugAlbum(project.name)}_export.zip`;
-      download(zipName, zipBytes, 'application/zip');
-
-      setExportState({
-        active: false,
-        current: total,
-        total,
-        label: '',
-        error: null,
-        doneMsg: `Pacote ${zipName} (${total} JPEGs + manifest.json + README.txt) exportado com sucesso.`,
-      });
-      store.getState().toast(`Exportação concluída: ${total} JPEGs gerados.`, 'ok');
-    } catch (e) {
-      setExportState({
-        active: false,
-        current: 0,
-        total: 0,
-        label: '',
-        error: e instanceof Error ? e.message : 'Falha na exportação do pacote.',
-        doneMsg: null,
-      });
+    } finally {
+      unsub();
     }
   };
 
   return (
     <Modal
-      title="Export para o laboratório"
+      title={`Exportar Álbum — Tamanho ${spec.name}`}
+      subtitle="Renderização direta dos arquivos originais em 300 DPI · Perfil sRGB"
+      icon={<FileImage className="h-4 w-4" />}
       onClose={() => {
-        abortRef.current = true;
+        if (exportState.active) void getDesktop().cancelExport();
         onClose();
       }}
       footer={
         <>
-          <span className="mr-auto text-xs text-neutral-400">
-            Inclui extensão automática de sangria (§0.4), janela de recorte exata, SHA-256 e manifest.json (§12).
+          <span className="mr-auto text-[11px] text-neutral-400">
+            {format === 'jpeg'
+              ? `JPEG ${jpegQuality}% (${chromaLabel}) · 300 DPI · sRGB`
+              : 'TIFF Sem Perdas (LZW) · 300 DPI · sRGB'}
           </span>
           {exportState.active ? (
             <button
-              className={`${btn} bg-red-700 text-white hover:bg-red-600`}
-              onClick={() => {
-                abortRef.current = true;
-              }}
+              type="button"
+              className={`${btn} bg-red-600 text-white hover:bg-red-500`}
+              onClick={() => void getDesktop().cancelExport()}
             >
-              Cancelar render
+              Cancelar Exportação
+            </button>
+          ) : null}
+          {exportState.doneOutDir ? (
+            <button
+              type="button"
+              className={`${btn} bg-emerald-600 text-white hover:bg-emerald-500`}
+              onClick={() => void getDesktop().openFolderInExplorer(exportState.doneOutDir!)}
+            >
+              Abrir Pasta Exportada
             </button>
           ) : null}
           <button
-            className={`${btn} bg-neutral-700 hover:bg-neutral-600`}
-            disabled={exportState.active}
-            onClick={() => download(`${slugAlbum(project.name)}.album.json`, JSON.stringify(project, null, 2))}
+            type="button"
+            className={`${btn} border border-white/10 bg-[#1e2129] text-neutral-200 hover:bg-[#262a34] hover:text-white`}
+            onClick={onClose}
           >
-            Baixar projeto (.album)
+            Fechar
           </button>
           <button
-            className={`${btn} bg-neutral-700 hover:bg-neutral-600`}
+            type="button"
+            className={`${btn} bg-amber-500 font-bold text-neutral-950 shadow-[0_2px_12px_rgba(245,158,11,0.28)] hover:bg-amber-400`}
             disabled={blocking.length > 0 || exportState.active}
-            title={blocking.length ? 'Resolva (ou reconheça) os erros bloqueantes' : ''}
-            onClick={() => download('manifest.json', JSON.stringify(manifest, null, 2))}
+            onClick={() => void handleExport()}
           >
-            Baixar manifest.json
-          </button>
-          <button
-            className={`${btn} bg-amber-500 text-neutral-950 hover:bg-amber-400`}
-            disabled={blocking.length > 0 || exportState.active}
-            title={blocking.length ? 'Resolva (ou reconheça) os erros bloqueantes antes de exportar' : 'Renderiza todos os JPEGs + manifest.json + README.txt em um pacote ZIP'}
-            onClick={() => void handleExportZip()}
-          >
-            {exportState.active ? `Exportando (${exportState.current}/${exportState.total})…` : 'Exportar JPEGs (.zip)'}
+            {exportState.active
+              ? `Exportando (${exportState.current}/${exportState.total})…`
+              : `Exportar ${project.spreads.length} Lâminas`}
           </button>
         </>
       }
     >
-      <input
-        ref={relinkInputRef}
-        type="file"
-        multiple
-        accept="image/*"
-        className="hidden"
-        onChange={(e) => {
-          void handleRelinkFiles(e.target.files);
-          e.target.value = '';
-        }}
-      />
       {missingAssets.length > 0 ? (
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/50 bg-amber-950/60 px-3.5 py-2.5 text-xs text-amber-100">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-950/40 px-4 py-3 text-xs text-amber-100">
           <div>
-            <div className="font-semibold text-amber-300">
-              ⚠ {missingAssets.length} foto(s) deste álbum precisam ter seus arquivos originais religados
+            <div className="font-bold text-amber-300">
+              {missingAssets.length} foto(s) original(is) não encontrada(s) no disco
             </div>
             <div className="mt-0.5 text-[11px] text-amber-200/80">
-              Selecione os arquivos originais ({missingAssets.slice(0, 2).map((a) => a.path).join(', ')}{missingAssets.length > 2 ? '…' : ''}) para restaurar as imagens em alta resolução antes de exportar.
+              Religue a pasta onde as fotos estão salvas antes de exportar.
             </div>
           </div>
           <button
             type="button"
-            disabled={relinkBusy !== null || exportState.active}
-            onClick={() => relinkInputRef.current?.click()}
-            className="rounded-md bg-amber-500 px-3 py-1.5 font-semibold text-neutral-950 hover:bg-amber-400 disabled:opacity-40"
+            disabled={relinkBusy || exportState.active}
+            onClick={() => void handleRelinkFolder()}
+            className="rounded-lg bg-amber-500 px-3.5 py-1.5 font-bold text-neutral-950 transition hover:bg-amber-400 disabled:opacity-50"
           >
-            {relinkBusy ? `Religando ${relinkBusy.done}/${relinkBusy.total}…` : 'Religar arquivos das fotos…'}
-          </button>
-        </div>
-      ) : hasUploadedPhotos ? (
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-neutral-800 bg-neutral-800/50 px-3 py-2 text-xs text-neutral-300">
-          <span>Fotos importadas detectadas no álbum. Você pode religar os arquivos originais a qualquer momento para garantir resolução máxima (2048 px).</span>
-          <button
-            type="button"
-            disabled={relinkBusy !== null || exportState.active}
-            onClick={() => relinkInputRef.current?.click()}
-            className="rounded bg-neutral-700 px-2.5 py-1 font-semibold text-white hover:bg-neutral-600 disabled:opacity-40"
-          >
-            {relinkBusy ? `Religando ${relinkBusy.done}/${relinkBusy.total}…` : 'Religar arquivos das fotos'}
+            {relinkBusy ? 'Procurando…' : 'Religar Pasta de Fotos…'}
           </button>
         </div>
       ) : null}
+
       {exportState.active ? (
-        <div className="mb-4 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
-          <div className="mb-1.5 flex items-center justify-between font-semibold text-amber-200">
-            <span>{exportState.label}</span>
-            <span className="tabular-nums">
+        <div className="mb-4 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-xs">
+          <div className="mb-2 flex items-center justify-between font-semibold text-amber-200">
+            <span>Renderizando {exportState.fileName}…</span>
+            <span className="font-mono tabular-nums">
               {exportState.current}/{exportState.total}
             </span>
           </div>
-          <div className="h-2 w-full overflow-hidden rounded bg-neutral-800">
+          <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
             <div
               className="h-full bg-amber-500 transition-all duration-150"
               style={{ width: `${exportState.total ? (exportState.current / exportState.total) * 100 : 0}%` }}
@@ -482,144 +569,237 @@ export function ExportModal({ onClose }: { onClose: () => void }) {
           </div>
         </div>
       ) : null}
-      {exportState.error ? <div className="mb-4 rounded-lg bg-red-900/50 px-3 py-2 text-xs text-red-200">{exportState.error}</div> : null}
-      {exportState.doneMsg ? <div className="mb-4 rounded-lg bg-emerald-900/40 px-3 py-2 text-xs text-emerald-200">✓ {exportState.doneMsg}</div> : null}
 
-      <div className="grid gap-4 md:grid-cols-[1fr_1.2fr]">
-        <div className="space-y-3 text-sm">
-          <div className="rounded-lg bg-neutral-800/60 p-3">
-            <div className="font-semibold">{spec.productName}</div>
-            <div className="text-xs text-neutral-400">
-              {spec.labName} · {spec.region} · {spec.binding === 'layflat' ? 'lay-flat' : 'encadernação comum'}
+      {exportState.error ? (
+        <div className="mb-4 rounded-xl border border-red-500/30 bg-red-950/50 px-4 py-2.5 text-xs text-red-200">
+          {exportState.error}
+        </div>
+      ) : null}
+
+      {exportState.doneOutDir ? (
+        <div className="mb-4 flex items-center gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-950/40 px-4 py-3 text-xs text-emerald-200">
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+          <span>
+            {exportState.doneCount} lâminas exportadas para{' '}
+            <span className="font-mono font-semibold text-emerald-100">{exportState.doneOutDir}</span>.
+          </span>
+        </div>
+      ) : null}
+
+      <div className="grid gap-5 md:grid-cols-[1.08fr_1fr]">
+        {/* Coluna Esquerda: Especificações, Formato, Qualidade JPEG e Destino */}
+        <div className="space-y-3.5 text-xs">
+          {/* Resumo do Preset */}
+          <div className="rounded-xl border border-white/[0.08] bg-[#1e2129] p-4">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-bold text-white">Formato {spec.name}</span>
+              <span className="rounded-md border border-emerald-500/25 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                300 DPI · Lâmina Inteira
+              </span>
             </div>
-            {!spec.labApproved ? (
-              <div className="mt-2 rounded bg-amber-900/50 px-2 py-1 text-[11px] text-amber-200">
-                Perfil não validado pelo laboratório — valores ilustrativos [VERIFICAR]. Não enviar a um lab real.
+            <dl className="mt-3 grid grid-cols-2 gap-y-2 text-xs">
+              <dt className="text-neutral-400">Dimensões físicas:</dt>
+              <dd className="text-right font-medium text-neutral-100">
+                {String(sizes.spread.cm[0]).replace('.', ',')} × {String(sizes.spread.cm[1]).replace('.', ',')} cm
+              </dd>
+              <dt className="text-neutral-400">Resolução de saída:</dt>
+              <dd className="text-right font-mono font-medium text-neutral-100">
+                {sizes.spread.px[0]} × {sizes.spread.px[1]} px
+              </dd>
+              <dt className="text-neutral-400">Lâminas / Páginas:</dt>
+              <dd className="text-right text-neutral-100">
+                {project.spreads.length} lâminas ({totalPages(project)} páginas)
+              </dd>
+              <dt className="text-neutral-400">Refile / Zona de Segurança:</dt>
+              <dd className="text-right text-neutral-300">0 cm / 0 cm</dd>
+            </dl>
+          </div>
+
+          {/* Seletor de Formato + Controle de Qualidade JPEG */}
+          <div className="rounded-xl border border-white/[0.08] bg-[#1e2129] p-4">
+            <div className="mb-2.5 font-semibold text-neutral-200">Formato de Saída</div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={exportState.active}
+                onClick={() => setFormat('jpeg')}
+                className={`rounded-lg border px-3 py-2.5 text-left transition ${
+                  format === 'jpeg'
+                    ? 'border-amber-500 bg-amber-500/12 text-white shadow-[0_0_0_1px_rgba(245,158,11,0.25)]'
+                    : 'border-white/[0.08] bg-[#14161b] text-neutral-400 hover:border-white/20 hover:text-neutral-200'
+                }`}
+              >
+                <div className="font-bold">JPEG</div>
+                <div className="mt-0.5 text-[10px] text-neutral-400">Padrão laboratório · sRGB</div>
+              </button>
+              <button
+                type="button"
+                disabled={exportState.active}
+                onClick={() => setFormat('tiff')}
+                className={`rounded-lg border px-3 py-2.5 text-left transition ${
+                  format === 'tiff'
+                    ? 'border-amber-500 bg-amber-500/12 text-white shadow-[0_0_0_1px_rgba(245,158,11,0.25)]'
+                    : 'border-white/[0.08] bg-[#14161b] text-neutral-400 hover:border-white/20 hover:text-neutral-200'
+                }`}
+              >
+                <div className="font-bold">TIFF Sem Perdas (LZW)</div>
+                <div className="mt-0.5 text-[10px] text-neutral-400">Compressão LZW · sRGB</div>
+              </button>
+            </div>
+
+            {format === 'jpeg' ? (
+              <div className="mt-3.5 rounded-lg border border-white/[0.07] bg-[#14161b] p-3.5">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 font-semibold text-neutral-200">
+                    <Gauge className="h-3.5 w-3.5 text-amber-400" />
+                    Qualidade JPEG
+                  </span>
+                  <span className="rounded bg-amber-500/15 px-2 py-0.5 font-mono text-xs font-bold text-amber-300">
+                    {jpegQuality}%
+                  </span>
+                </div>
+
+                {/* 3 Botões Rápidos */}
+                <div className="grid grid-cols-3 gap-1.5">
+                  {JPEG_PRESETS.map((preset) => {
+                    const active = jpegQuality === preset.quality;
+                    return (
+                      <button
+                        key={preset.quality}
+                        type="button"
+                        disabled={exportState.active}
+                        onClick={() => setJpegQuality(preset.quality)}
+                        title={preset.desc}
+                        className={`rounded-md border px-2 py-1.5 text-center transition ${
+                          active
+                            ? 'border-amber-500 bg-amber-500/15 text-amber-200'
+                            : 'border-white/[0.08] bg-[#1a1d24] text-neutral-300 hover:border-white/20 hover:text-white'
+                        }`}
+                      >
+                        <div className="text-[11px] font-bold whitespace-nowrap">{preset.label}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Slider fino 60% a 100% */}
+                <div className="mt-3">
+                  <input
+                    type="range"
+                    min={60}
+                    max={100}
+                    step={1}
+                    disabled={exportState.active}
+                    value={jpegQuality}
+                    onChange={(e) => setJpegQuality(Number(e.target.value))}
+                    className="w-full"
+                  />
+                  <div className="mt-1 flex items-center justify-between text-[10px] text-neutral-500">
+                    <span>60%</span>
+                    <span className={jpegQuality >= 96 ? 'font-semibold text-emerald-300' : 'text-neutral-300'}>
+                      Subamostragem: {chromaLabel}
+                    </span>
+                    <span>100%</span>
+                  </div>
+                </div>
               </div>
             ) : null}
-          </div>
 
-          <div className="rounded-lg bg-neutral-800/60 p-3 text-xs">
-            <div className="mb-2 font-semibold text-neutral-300">Resolução de renderização JPEG</div>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                disabled={exportState.active}
-                onClick={() => setResMode('print')}
-                className={`rounded-md border px-2.5 py-2 text-left transition ${
-                  resMode === 'print' ? 'border-amber-500 bg-amber-500/15 text-white' : 'border-neutral-700 bg-neutral-900/60 text-neutral-400 hover:border-neutral-500'
-                }`}
-              >
-                <div className="font-semibold">Impressão Final ({spec.dpi} DPI)</div>
-                <div className="mt-0.5 tabular-nums text-[11px] text-neutral-400">
-                  {sizes.spread.px[0]}×{sizes.spread.px[1]} px
-                </div>
-              </button>
-              <button
-                type="button"
-                disabled={exportState.active}
-                onClick={() => setResMode('hd')}
-                className={`rounded-md border px-2.5 py-2 text-left transition ${
-                  resMode === 'hd' ? 'border-amber-500 bg-amber-500/15 text-white' : 'border-neutral-700 bg-neutral-900/60 text-neutral-400 hover:border-neutral-500'
-                }`}
-              >
-                <div className="font-semibold">Alta Definição (2560 px)</div>
-                <div className="mt-0.5 tabular-nums text-[11px] text-neutral-400">
-                  {resolveExportCanvasDimensions(sizes.spread.px, 'hd')[0]}×{resolveExportCanvasDimensions(sizes.spread.px, 'hd')[1]} px · rápido
-                </div>
-              </button>
+            {/* Estimativa de tamanho */}
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#14161b] px-3 py-2 text-[11px] text-neutral-300">
+              <span className="flex items-center gap-1.5 text-neutral-400">
+                <HardDrive className="h-3.5 w-3.5 text-sky-400" />
+                Tamanho estimado:
+              </span>
+              <div className="flex items-center gap-2 font-mono">
+                <span className="text-neutral-200">~{formatMbPt(sizeEstimate.perSpreadMB)} / lâmina</span>
+                <span className="text-neutral-600">·</span>
+                <span className="font-semibold text-amber-300">~{formatMbPt(sizeEstimate.totalMB)} total</span>
+              </div>
             </div>
           </div>
 
-          <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 rounded-lg bg-neutral-800/60 p-3 text-xs">
-            <dt className="text-neutral-400">Páginas</dt>
-            <dd>
-              {totalPages(project)} ({project.spreads.length} spreads)
-            </dd>
-            <dt className="text-neutral-400">Spread (com sangria)</dt>
-            <dd className="tabular-nums">
-              {sizes.spread.px[0]}×{sizes.spread.px[1]} px · {sizes.spread.mm[0]}×{sizes.spread.mm[1]} mm
-            </dd>
-            {sizes.cover ? (
-              <>
-                <dt className="text-neutral-400">Capa (com wrap)</dt>
-                <dd className="tabular-nums">
-                  {sizes.cover.px[0]}×{sizes.cover.px[1]} px · lombada {sizes.cover.spineMM} mm
-                </dd>
-              </>
-            ) : null}
-            <dt className="text-neutral-400">Saída</dt>
-            <dd>
-              {spec.export.format.toUpperCase()} (q{spec.export.jpegQuality ?? 95}) · {spec.dpi} DPI · {spec.export.iccProfile} ·{' '}
-              {spec.export.layout === 'spread' ? 'por spread' : 'por página'}
-            </dd>
-            <dt className="text-neutral-400">Sangria / safe zone</dt>
-            <dd>
-              {spec.bleedMM} mm / {spec.safeZoneMM} mm
-            </dd>
-          </dl>
-          <div className="rounded-lg bg-neutral-800/60 p-3">
-            <div className="mb-2 flex items-center justify-between text-xs font-semibold text-neutral-300">
-              <span>Arquivos ({manifest.files.length})</span>
-              <span className="font-normal text-neutral-400">Clique em JPG para baixar individualmente</span>
-            </div>
-            <div className="max-h-52 space-y-1 overflow-auto font-mono text-[11px] text-neutral-300">
-              {manifest.files.map((f) => (
-                <div key={f.name} className="flex items-center justify-between gap-2 rounded bg-neutral-900/50 px-2 py-1">
-                  <span className="min-w-0 flex-1 truncate" title={f.sha256 ? `${f.name} · SHA-256: ${f.sha256}` : f.name}>
-                    {f.name}
-                  </span>
-                  <span className="shrink-0 tabular-nums text-neutral-500">
-                    {f.px[0]}×{f.px[1]}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={blocking.length > 0 || exportState.active}
-                    onClick={() => void handleDownloadSingleJpeg(f)}
-                    className="shrink-0 rounded bg-neutral-700 px-2 py-0.5 font-sans text-[10px] font-semibold text-amber-300 hover:bg-neutral-600 disabled:opacity-40"
-                    title={blocking.length > 0 ? 'Resolva os erros bloqueantes primeiro' : `Renderizar e baixar ${f.name}`}
-                  >
-                    Baixar JPG
-                  </button>
-                </div>
-              ))}
+          {/* Pasta de Destino */}
+          <div className="rounded-xl border border-white/[0.08] bg-[#1e2129] p-4">
+            <div className="mb-2 font-semibold text-neutral-200">Pasta de Destino</div>
+            <div className="flex items-center gap-2">
+              <input
+                readOnly
+                value={outDir || 'Selecione uma pasta de saída…'}
+                className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#13151a] px-3 py-2 font-mono text-[11px] text-neutral-300 outline-none"
+              />
+              <button
+                type="button"
+                disabled={exportState.active}
+                onClick={() => void handlePickFolder()}
+                className="flex shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-[#252934] px-3.5 py-2 font-semibold text-white transition hover:border-white/20 hover:bg-[#2d3240]"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
+                Escolher…
+              </button>
             </div>
           </div>
         </div>
-        <div>
-          <div className="mb-2 flex items-center gap-3 text-sm">
-            <span className="font-semibold">Validação</span>
-            <span className="text-red-400">{counts.error} erro(s)</span>
-            <span className="text-amber-300">{counts.warning} aviso(s)</span>
-            {blocking.length === 0 ? <span className="text-emerald-400">✓ pronto para exportar</span> : <span className="text-red-300">{blocking.length} bloqueante(s)</span>}
+
+        {/* Coluna Direita: Conferência Pré-Exportação */}
+        <div className="flex flex-col rounded-xl border border-white/[0.08] bg-[#1e2129] p-4">
+          <div className="mb-3 flex flex-wrap items-center gap-2.5 text-xs">
+            <span className="font-bold text-white">Conferência Pré-Exportação</span>
+            <span className="rounded bg-red-500/15 px-2 py-0.5 text-[11px] font-medium text-red-300">
+              {counts.error} erro(s)
+            </span>
+            <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300">
+              {counts.warning} aviso(s)
+            </span>
+            {blocking.length === 0 ? (
+              <span className="ml-auto font-semibold text-emerald-400">✓ Pronto para exportar</span>
+            ) : (
+              <span className="ml-auto flex items-center gap-1 font-semibold text-red-300">
+                <AlertTriangle className="h-3.5 w-3.5" />
+                {blocking.length} bloqueante(s)
+              </span>
+            )}
           </div>
-          <ul className="max-h-[46vh] space-y-1.5 overflow-auto pr-1">
-            {issues.length === 0 ? <li className="text-sm text-neutral-400">Nenhum problema encontrado.</li> : null}
+
+          <ul className="max-h-[420px] flex-1 space-y-2 overflow-y-auto pr-1">
+            {issues.length === 0 ? (
+              <li className="flex flex-col items-center justify-center rounded-lg border border-dashed border-white/[0.08] bg-[#14161b] py-12 text-center text-xs text-neutral-400">
+                <CheckCircle2 className="mb-2 h-6 w-6 text-emerald-400/80" />
+                Nenhum problema encontrado. Álbum pronto para o laboratório!
+              </li>
+            ) : null}
             {issues.map((i) => (
               <li
                 key={i.id}
-                className={`rounded border-l-4 bg-neutral-800/60 px-3 py-2 text-xs ${
-                  i.severity === 'error' ? 'border-red-500' : i.severity === 'warning' ? 'border-amber-400' : 'border-neutral-500'
+                className={`rounded-lg border border-white/[0.06] border-l-4 bg-[#14161b] px-3.5 py-2.5 text-xs ${
+                  i.severity === 'error'
+                    ? 'border-l-red-500'
+                    : i.severity === 'warning'
+                      ? 'border-l-amber-400'
+                      : 'border-l-neutral-500'
                 }`}
               >
                 <div className="flex items-start gap-2">
-                  <span className="font-mono text-[10px] text-neutral-500">{i.code}</span>
-                  <span className="flex-1 text-neutral-200">{i.message}</span>
+                  <span className="flex-1 leading-relaxed text-neutral-200">{i.message}</span>
                   {i.spreadId ? (
-                    <button onClick={() => goto(i.spreadId, i.frameId)} className="shrink-0 rounded bg-neutral-700 px-1.5 py-0.5 hover:bg-neutral-600">
-                      ir
+                    <button
+                      type="button"
+                      onClick={() => gotoSpread(i.spreadId, i.frameId)}
+                      className="shrink-0 rounded-md border border-white/10 bg-[#232732] px-2.5 py-1 text-[10px] font-semibold text-neutral-200 transition hover:border-amber-400/50 hover:text-white"
+                    >
+                      Ir
                     </button>
                   ) : null}
                 </div>
-                {i.suggestedFix ? <div className="mt-1 text-neutral-400">↳ {i.suggestedFix}</div> : null}
+                {i.suggestedFix ? <div className="mt-1 text-[11px] text-neutral-400">↳ {i.suggestedFix}</div> : null}
                 {i.overridable ? (
-                  <label className="mt-1 flex items-center gap-1.5 text-neutral-300">
+                  <label className="mt-2 flex cursor-pointer items-center gap-2 text-[11px] text-neutral-300">
                     <input
                       type="checkbox"
-                      className="accent-amber-500"
+                      className="h-3.5 w-3.5 accent-amber-500"
                       checked={overrides.includes(i.id)}
                       onChange={() =>
-                        store.getState().commit('Reconhecer erro de export', (d) => {
+                        store.getState().commit('Ignorar alerta de DPI', (d) => {
                           const set = new Set(d.exportOverrides ?? []);
                           if (set.has(i.id)) set.delete(i.id);
                           else set.add(i.id);
@@ -627,213 +807,13 @@ export function ExportModal({ onClose }: { onClose: () => void }) {
                         })
                       }
                     />
-                    Reconheço e quero exportar assim (fica registrado em manifest.overrides)
+                    <span>Reconheço e desejo exportar assim mesmo</span>
                   </label>
                 ) : null}
               </li>
             ))}
           </ul>
-          <details className="mt-3">
-            <summary className="cursor-pointer text-xs text-neutral-400">manifest.json (prévia)</summary>
-            <pre className="mt-2 max-h-64 overflow-auto rounded bg-black/50 p-3 text-[11px] text-neutral-300">{JSON.stringify(manifest, null, 2)}</pre>
-          </details>
         </div>
-      </div>
-    </Modal>
-  );
-}
-
-// ------------------------------------------------------------------ Publish (Fluxo G, §6)
-
-async function flush(store: StoreApi<EditorState>) {
-  const st = store.getState();
-  const doc = st.transientBefore ?? st.project;
-  const res = await fetch(`/api/projects/${doc.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ doc }) });
-  if (res.ok && store.getState().version === st.version) store.setState({ saveState: 'saved' });
-  return res.ok;
-}
-
-const STATUS_PT: Record<string, string> = {
-  draft: 'rascunho',
-  in_review: 'em revisão',
-  changes_requested: 'alterações pedidas',
-  approved: 'aprovado',
-  archived: 'arquivado',
-  pending: 'pendente',
-};
-
-export function PublishModal({ onClose }: { onClose: () => void }) {
-  const project = useEd((s) => s.project);
-  const proof = useEd((s) => s.proof);
-  const store = useEditorStore();
-  const storageKey = `lamina-proof-link-${project.id}`;
-  const [link, setLink] = useState<string | null>(() => (typeof window !== 'undefined' ? window.localStorage.getItem(storageKey) : null));
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
-
-  useEffect(() => {
-    fetch(`/api/projects/${project.id}/proofing`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((j: { session: ProofSessionView | null } | null) => j && store.setState({ proof: j.session }))
-      .catch(() => undefined);
-  }, [project.id, store]);
-
-  const publish = async (rotate: boolean) => {
-    setBusy(true);
-    setMsg(null);
-    try {
-      if (!(await flush(store))) throw new Error('save');
-      const r = await fetch(`/api/projects/${project.id}/proofing`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'publish', rotate }),
-      });
-      const j = (await r.json()) as { session: ProofSessionView; token: string | null; changed: number; error?: string };
-      if (!r.ok) throw new Error(j.error);
-      store.setState({ proof: j.session });
-      if (j.token) {
-        const url = `${window.location.origin}/proof/${j.token}`;
-        window.localStorage.setItem(storageKey, url);
-        setLink(url);
-      }
-      setMsg(j.changed ? `${j.changed} spread(s) publicados com nova versão.` : 'Nada mudou desde a última publicação (nenhuma versão nova).');
-    } catch {
-      setMsg('Falha ao publicar. Tente novamente.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const resolve = async (commentId: string, resolved: boolean) => {
-    const r = await fetch(`/api/projects/${project.id}/proofing`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'resolve', commentId, resolved }),
-    });
-    if (r.ok) store.setState({ proof: ((await r.json()) as { session: ProofSessionView }).session });
-  };
-
-  const gotoSpread = (spreadId: string) => {
-    const idx = spreadId === project.cover.id ? -1 : project.spreads.findIndex((s) => s.id === spreadId);
-    if (idx < -1) return;
-    store.getState().setCurrent(idx);
-    onClose();
-  };
-
-  return (
-    <Modal
-      title="Cloud proofing — revisão com o cliente"
-      onClose={onClose}
-      footer={
-        <>
-          {proof ? (
-            <button className={`${btn} mr-auto bg-neutral-700 hover:bg-neutral-600`} disabled={busy} onClick={() => void publish(true)} title="O link antigo deixa de funcionar">
-              Gerar novo link (revoga o anterior)
-            </button>
-          ) : null}
-          <button className={`${btn} bg-neutral-700 hover:bg-neutral-600`} onClick={onClose}>
-            Fechar
-          </button>
-          <button className={`${btn} bg-sky-600 text-white hover:bg-sky-500`} disabled={busy} onClick={() => void publish(false)}>
-            {busy ? 'Publicando…' : proof ? 'Republicar alterações' : 'Publicar'}
-          </button>
-        </>
-      }
-    >
-      <div className="space-y-4 text-sm">
-        <p className="text-xs leading-relaxed text-neutral-400">
-          Versões nascem na publicação: só spreads com <code>contentHash</code> diferente ganham versão nova. Comentários sobre versões anteriores ficam marcados como
-          “stale” (derivado, não armazenado). O servidor guarda apenas o SHA-256 do token; o link fica salvo só neste navegador. Rostos, nomes de arquivo e EXIF não são
-          enviados (§6.5).
-        </p>
-        {msg ? <div className="rounded bg-neutral-800 px-3 py-2 text-xs">{msg}</div> : null}
-        {link ? (
-          <div className="rounded-lg bg-neutral-800/60 p-3">
-            <div className="mb-1 text-xs text-neutral-400">Link do cliente (sem login)</div>
-            <div className="flex flex-wrap gap-2">
-              <input readOnly value={link} className="min-w-0 flex-1 rounded bg-black/40 px-2 py-1 font-mono text-xs" onFocus={(e) => e.target.select()} />
-              <button
-                className={`${btn} bg-neutral-700 hover:bg-neutral-600`}
-                onClick={() => {
-                  void navigator.clipboard?.writeText(link);
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 1500);
-                }}
-              >
-                {copied ? 'Copiado!' : 'Copiar'}
-              </button>
-              <a className={`${btn} bg-neutral-700 hover:bg-neutral-600`} href={link} target="_blank" rel="noreferrer">
-                Abrir
-              </a>
-              <a
-                className={`${btn} bg-emerald-600 text-white hover:bg-emerald-500`}
-                target="_blank"
-                rel="noreferrer"
-                href={`https://wa.me/?text=${encodeURIComponent(`Seu álbum "${project.name}" está pronto para revisão: ${link}`)}`}
-              >
-                WhatsApp
-              </a>
-            </div>
-          </div>
-        ) : proof ? (
-          <div className="rounded bg-neutral-800 px-3 py-2 text-xs text-neutral-300">Sessão existente, mas o link não está salvo neste navegador. Gere um novo link (revoga o anterior).</div>
-        ) : null}
-
-        {proof ? (
-          <>
-            <div className="flex flex-wrap items-center gap-3 text-xs">
-              <span className="rounded-full bg-sky-900 px-2 py-0.5 font-semibold text-sky-200">{STATUS_PT[proof.status] ?? proof.status}</span>
-              <span className="text-neutral-400">versão publicada {proof.publishedVersion}</span>
-              <span className="text-neutral-400">
-                {proof.snapshot.spreads.filter((s) => s.status === 'approved').length}/{proof.snapshot.spreads.length} aprovados
-              </span>
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {proof.snapshot.spreads.map((s) => (
-                <button
-                  key={s.spreadId}
-                  onClick={() => gotoSpread(s.spreadId)}
-                  className={`rounded px-2 py-1 text-[11px] ${
-                    s.status === 'approved' ? 'bg-emerald-900 text-emerald-200' : s.status === 'changes_requested' ? 'bg-red-900 text-red-200' : 'bg-neutral-800 text-neutral-300'
-                  }`}
-                >
-                  {s.label} · v{s.version}
-                </button>
-              ))}
-            </div>
-            <div>
-              <div className="mb-2 text-xs font-semibold text-neutral-300">Comentários ({proof.comments.length})</div>
-              {proof.comments.length === 0 ? <div className="text-xs text-neutral-500">Nenhum comentário ainda.</div> : null}
-              <ul className="space-y-1.5">
-                {proof.comments.map((c) => {
-                  const label = proof.snapshot.spreads.find((s) => s.spreadId === c.spreadId)?.label ?? 'spread removido';
-                  return (
-                    <li key={c.id} className={`rounded bg-neutral-800/60 px-3 py-2 text-xs ${c.resolved ? 'opacity-50' : ''}`}>
-                      <div className="flex items-center gap-2">
-                        <button className="font-semibold text-sky-300 hover:underline" onClick={() => gotoSpread(c.spreadId)}>
-                          {label}
-                        </button>
-                        <span className="text-neutral-400">{c.authorName}</span>
-                        <span className={`rounded px-1 text-[10px] ${c.type === 'change_request' ? 'bg-red-900/60 text-red-200' : 'bg-neutral-700'}`}>
-                          {c.type === 'change_request' ? 'alteração' : c.type === 'question' ? 'dúvida' : 'aprovação'}
-                        </span>
-                        {c.stale ? <span className="rounded bg-neutral-700 px-1 text-[10px] text-neutral-300">versão anterior</span> : null}
-                        <label className="ml-auto flex items-center gap-1 text-neutral-400">
-                          <input type="checkbox" checked={c.resolved} onChange={(e) => void resolve(c.id, e.target.checked)} className="accent-sky-500" />
-                          resolvido
-                        </label>
-                      </div>
-                      <div className="mt-1 text-neutral-200">{c.text}</div>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          </>
-        ) : (
-          <div className="text-xs text-neutral-500">Ainda não publicado.</div>
-        )}
       </div>
     </Modal>
   );

@@ -1,15 +1,12 @@
-// Prepress math + crop math. See §0.4 and §5.2 of docs/CONTEXTO_PROJETO.md.
 import type {
   AlbumSpec,
-  CanvasGeometrySnapshot,
   Crop,
   FaceRect,
-  ImageSource,
+  ImageAsset,
   MM,
   Project,
   ProjectSettings,
   Rect,
-  Spread,
 } from './types';
 
 export const MM_PER_INCH = 25.4;
@@ -17,9 +14,14 @@ export const PT_PER_MM = 72 / 25.4;
 
 export const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
 
-/** §0.4 — ceil with epsilon so floating point noise never adds a pixel. */
+/**
+ * Exact pixel dimension rounded to nearest integer matching SmartAlbums / Photoshop @300 DPI:
+ * 15x21 (425 x 152 mm) -> 5020 x 1795 px
+ * 20x30 (600 x 200 mm) -> 7087 x 2362 px
+ * 30x30 (600 x 280 mm) -> 7087 x 3307 px
+ */
 export function px(mm: MM, dpi: number): number {
-  return Math.ceil((mm * dpi) / MM_PER_INCH - 1e-9);
+  return Math.max(1, Math.round((mm * dpi) / MM_PER_INCH));
 }
 
 export interface Area {
@@ -29,38 +31,25 @@ export interface Area {
   h: MM;
 }
 
-export interface CanvasGeometry extends CanvasGeometrySnapshot {
-  bleed: MM; // bleed (spread) or wrap (cover)
-  area: Area; // usable area for automatic layouts (mm from trim origin)
-  pageW: MM; // width of one page (spread) or one board (cover)
+export interface CanvasGeometry {
+  kind: 'spread';
+  trimW: MM;
+  trimH: MM;
+  bleed: MM;
+  area: Area;
+  pageW: MM;
+  foldX: number;
+  foldBandMM: MM;
   foldSeverity: number;
   safeZoneMM: MM;
   spacing: MM;
-  spineMM?: MM;
-  hingeMM?: MM;
-  frontX?: MM;
+  outerMargin?: MM;
+  symmetricPageMargin?: boolean;
+  panoramicFullBleed?: boolean;
 }
 
 export function totalPages(p: Pick<Project, 'spreads'>): number {
   return p.spreads.length * 2;
-}
-
-/** §5.2.2 — linear interpolation; outside the table is an error (flagged, value clamped). */
-export function spineMM(spec: AlbumSpec, pages: number): { mm: MM; outOfTable: boolean } {
-  const t = [...spec.cover.spineTable].sort((a, b) => a[0] - b[0]);
-  if (t.length === 0) return { mm: 0, outOfTable: spec.cover.type === 'photo_wrap' };
-  if (pages < t[0][0]) return { mm: t[0][1], outOfTable: true };
-  const last = t[t.length - 1];
-  if (pages > last[0]) return { mm: last[1], outOfTable: true };
-  for (let i = 0; i < t.length - 1; i++) {
-    const [p0, s0] = t[i];
-    const [p1, s1] = t[i + 1];
-    if (pages >= p0 && pages <= p1) {
-      const f = p1 === p0 ? 0 : (pages - p0) / (p1 - p0);
-      return { mm: s0 + f * (s1 - s0), outOfTable: false };
-    }
-  }
-  return { mm: last[1], outOfTable: false };
 }
 
 export function spreadGeometry(spec: AlbumSpec, settings: ProjectSettings): CanvasGeometry {
@@ -73,53 +62,23 @@ export function spreadGeometry(spec: AlbumSpec, settings: ProjectSettings): Canv
     trimW,
     trimH,
     pageW,
-    bleed: spec.bleedMM,
-    area: { x: m, y: m, w: trimW - 2 * m, h: trimH - 2 * m },
+    bleed: 0,
+    area: { x: m, y: m, w: Math.max(10, trimW - 2 * m), h: Math.max(10, trimH - 2 * m) },
     foldX: 0.5,
     foldBandMM: spec.foldBandMM,
-    foldSeverity: spec.binding === 'layflat' ? 0.3 : 1,
-    safeZoneMM: spec.safeZoneMM,
+    foldSeverity: 0.3,
+    safeZoneMM: 0,
     spacing: settings.photoSpacing,
+    outerMargin: settings.outerMargin,
+    symmetricPageMargin: settings.symmetricPageMargin ?? false,
+    panoramicFullBleed: settings.panoramicFullBleed ?? true,
   };
 }
 
-/** §5.2.3 — flat cover: back | hinge | spine | hinge | front. Wrap acts as bleed. */
-export function coverGeometry(spec: AlbumSpec, settings: ProjectSettings, pages: number): CanvasGeometry {
-  const c = spec.cover;
-  const spine = spineMM(spec, pages).mm;
-  const trimW = 2 * c.boardWidthMM + spine + 2 * c.hingeMM;
-  const trimH = c.boardHeightMM;
-  const frontX = c.boardWidthMM + 2 * c.hingeMM + spine;
-  const m = settings.outerMargin;
-  return {
-    kind: 'cover',
-    trimW,
-    trimH,
-    pageW: c.boardWidthMM,
-    bleed: c.wrapMM,
-    area: { x: frontX + m, y: m, w: c.boardWidthMM - 2 * m, h: trimH - 2 * m },
-    foldX: 0.5,
-    foldBandMM: spine + 2 * c.hingeMM,
-    foldSeverity: 1,
-    safeZoneMM: spec.safeZoneMM,
-    spacing: settings.photoSpacing,
-    spineMM: spine,
-    hingeMM: c.hingeMM,
-    frontX,
-  };
+export function geometryFor(project: Pick<Project, 'albumSpec' | 'settings'>): CanvasGeometry {
+  return spreadGeometry(project.albumSpec, project.settings);
 }
 
-export function geometryFor(project: Project, spread: Pick<Spread, 'kind'>): CanvasGeometry {
-  return spread.kind === 'cover'
-    ? coverGeometry(project.albumSpec, project.settings, totalPages(project))
-    : spreadGeometry(project.albumSpec, project.settings);
-}
-
-export function geometrySnapshot(g: CanvasGeometry): CanvasGeometrySnapshot {
-  return { kind: g.kind, trimW: g.trimW, trimH: g.trimH, foldX: g.foldX, foldBandMM: g.foldBandMM };
-}
-
-/** §0.4 — aspect of a normalized rect MUST go through millimetres. */
 export function frameAspect(rect: Rect, g: { trimW: MM; trimH: MM }): number {
   return (rect.w * g.trimW) / Math.max(1e-9, rect.h * g.trimH);
 }
@@ -128,14 +87,12 @@ export function cropLossFor(aImg: number, aFrame: number): number {
   return 1 - Math.min(aFrame / aImg, aImg / aFrame);
 }
 
-/** Visible window size (fraction of the image) for cover fit at a zoom. */
 export function visibleSize(aImg: number, aFrame: number, zoom = 1): { vw: number; vh: number } {
   const z = Math.max(1, zoom);
   if (aImg > aFrame) return { vw: aFrame / aImg / z, vh: 1 / z };
   return { vw: 1 / z, vh: aImg / aFrame / z };
 }
 
-/** Invariant I4. */
 export function clampCrop(crop: Crop, aImg: number, aFrame: number): Crop {
   const zoom = clamp(Number.isFinite(crop.zoom) ? crop.zoom : 1, 1, 8);
   const { vw, vh } = visibleSize(aImg, aFrame, zoom);
@@ -159,7 +116,6 @@ export function cropWindow(crop: Crop, aImg: number, aFrame: number): CropWindow
   return { x: c.cx - vw / 2, y: c.cy - vh / 2, w: vw, h: vh };
 }
 
-/** Projects a face (image coords) to canvas-normalized coords through crop + rect. Visible part only. */
 export function projectFace(face: FaceRect, rect: Rect, win: CropWindow): Rect | null {
   const x0 = clamp((face.x - win.x) / win.w, 0, 1);
   const y0 = clamp((face.y - win.y) / win.h, 0, 1);
@@ -169,7 +125,6 @@ export function projectFace(face: FaceRect, rect: Rect, win: CropWindow): Rect |
   return { x: rect.x + x0 * rect.w, y: rect.y + y0 * rect.h, w: (x1 - x0) * rect.w, h: (y1 - y0) * rect.h };
 }
 
-/** §5.2.5 — effective DPI considering crop. */
 export function effectiveDPI(
   img: { widthPx: number; aspect: number },
   rect: Rect,
@@ -183,51 +138,36 @@ export function effectiveDPI(
   return visiblePxW / Math.max(1e-9, frameWIn);
 }
 
-/** §0.4 — frames touching the trim edge get extended by the bleed on export. */
-export function bleedEdges(rect: Rect) {
-  const e = 1e-6;
-  return {
-    left: rect.x <= e,
-    top: rect.y <= e,
-    right: rect.x + rect.w >= 1 - e,
-    bottom: rect.y + rect.h >= 1 - e,
-  };
-}
-
 export interface ExportSizes {
   dpi: number;
-  spread: { mm: [number, number]; px: [number, number] };
-  cover: { mm: [number, number]; px: [number, number]; spineMM: number; outOfTable: boolean } | null;
+  spread: { mm: [number, number]; cm: [number, number]; px: [number, number] };
 }
 
-export function exportSizes(project: Project): ExportSizes {
+export function exportSizes(project: Pick<Project, 'albumSpec'>): ExportSizes {
   const spec = project.albumSpec;
   const dpi = spec.dpi;
-  const sw = 2 * spec.page.widthMM + 2 * spec.bleedMM;
-  const sh = spec.page.heightMM + 2 * spec.bleedMM;
-  let cover: ExportSizes['cover'] = null;
-  if (spec.cover.type === 'photo_wrap') {
-    const s = spineMM(spec, totalPages(project));
-    const c = spec.cover;
-    const cw = 2 * c.boardWidthMM + s.mm + 2 * c.hingeMM + 2 * c.wrapMM;
-    const ch = c.boardHeightMM + 2 * c.wrapMM;
-    cover = { mm: [round2(cw), round2(ch)], px: [px(cw, dpi), px(ch, dpi)], spineMM: round2(s.mm), outOfTable: s.outOfTable };
-  }
-  return { dpi, spread: { mm: [round2(sw), round2(sh)], px: [px(sw, dpi), px(sh, dpi)] }, cover };
+  const sw = 2 * spec.page.widthMM;
+  const sh = spec.page.heightMM;
+  return {
+    dpi,
+    spread: {
+      mm: [round2(sw), round2(sh)],
+      cm: [round2(sw / 10), round2(sh / 10)],
+      px: [px(sw, dpi), px(sh, dpi)],
+    },
+  };
 }
 
 export const round2 = (v: number) => Math.round(v * 100) / 100;
 
-/** Template tokens: {album} {index} {index:0N} {kind} {ext}. */
 export function formatFileName(
   template: string,
-  vars: { album: string; index: number; kind: string; ext: string },
+  vars: { album: string; index: number; ext: string },
 ): string {
-  const t = template && template.trim() ? template : '{index:02}_{kind}.{ext}';
+  const t = template && template.trim() ? template : '{album}_{index:02}.{ext}';
   return t.replace(/\{(\w+)(?::0?(\d+))?\}/g, (_m, key: string, pad?: string) => {
     if (key === 'index') return pad ? String(vars.index).padStart(Number(pad), '0') : String(vars.index);
     if (key === 'album') return vars.album;
-    if (key === 'kind') return vars.kind;
     if (key === 'ext') return vars.ext;
     return _m;
   });
@@ -243,33 +183,21 @@ export function slugAlbum(name: string): string {
   );
 }
 
-// ---------- Media (spike) ----------
+export type PreviewLevel = 0 | 1;
 
-export type PreviewLevel = 0 | 1 | 2;
-const LEVEL_PX: Record<PreviewLevel, number> = { 0: 256, 1: 1024, 2: 2048 };
-
-/** §8.3 — pick a preview level from on-screen pixels. */
 export function levelForPixels(screenPx: number): PreviewLevel {
-  if (screenPx < 300) return 0;
-  if (screenPx < 1200) return 1;
-  return 2;
+  return screenPx < 360 ? 0 : 1;
 }
 
 export function imageSrc(
-  img: { aspect: number; fingerprint: string; source: ImageSource },
+  img: Pick<ImageAsset, 'fingerprint' | 'previewVersion' | 'filePath'>,
   level: PreviewLevel,
 ): string {
-  const L = LEVEL_PX[level];
-  const s = img.source;
-  if (s.kind === 'pexels') {
-    const base = `https://images.pexels.com/photos/${s.photoId}/pexels-photo-${s.photoId}.jpeg?auto=compress&cs=tinysrgb`;
-    if (s.forceAspect) {
-      const w = img.aspect >= 1 ? L : Math.round(L * img.aspect);
-      const h = img.aspect >= 1 ? Math.round(L / img.aspect) : L;
-      return `${base}&fit=crop&w=${w}&h=${h}`;
-    }
-    return img.aspect >= 1 ? `${base}&w=${L}` : `${base}&h=${L}`;
-  }
-  if (s.kind === 'fixture') return `/api/fixtures?seed=${s.seed}&ar=${img.aspect.toFixed(4)}`;
-  return `/api/previews/${encodeURIComponent(img.fingerprint)}/${level}`;
+  const v = img.previewVersion ?? 1;
+  return `viva-media://preview/${encodeURIComponent(img.fingerprint)}/${level}?v=${v}`;
+}
+
+export function originalImageSrc(img: Pick<ImageAsset, 'filePath' | 'previewVersion'>): string {
+  const v = img.previewVersion ?? 1;
+  return `viva-media://file?path=${encodeURIComponent(img.filePath)}&v=${v}`;
 }

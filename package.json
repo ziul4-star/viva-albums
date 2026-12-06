@@ -1,38 +1,50 @@
 {
-  "name": "nextjs-postgresql-template",
+  "name": "viva-albums",
+  "version": "1.5.0",
+  "description": "Diagramação rápida de álbuns fotográficos para Windows, inspirada no SmartAlbums: montagem automática, variações de layout, linha do tempo de lâminas, ajuste de luz/cor por foto, integração com Photoshop e exportação em 300 DPI. Gratuito, 100% local e open source (MIT).",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ziul4-star/viva-albums.git"
+  },
+  "homepage": "https://github.com/ziul4-star/viva-albums#readme",
+  "bugs": {
+    "url": "https://github.com/ziul4-star/viva-albums/issues"
+  },
   "private": true,
+  "main": "dist-electron/main.cjs",
   "scripts": {
-    "dev": "next dev -p 3000 -H 0.0.0.0",
-    "build": "next build",
-    "start": "next start",
-    "lint": "eslint .",
-    "typecheck": "tsc --noEmit"
+    "dev:vite": "vite",
+    "build:renderer": "vite build",
+    "build:electron": "node scripts/build-electron.mjs",
+    "build": "node scripts/generate-icon.mjs && npm run build:renderer && npm run build:electron",
+    "check:engine": "tsx scripts/check-engine.ts",
+    "typecheck": "tsc --noEmit",
+    "dist:win": "node scripts/package-win.mjs"
   },
   "dependencies": {
-    "dotenv": "17.3.1",
-    "drizzle-orm": "0.45.2",
-    "exifr": "^7.1.3",
-    "immer": "^11.2.9",
-    "next": "16.2.6",
-    "pg": "8.20.0",
-    "react": "19.2.6",
-    "react-dom": "19.2.6",
-    "react-markdown": "^10.1.0",
-    "react-virtuoso": "^4.18.19",
-    "remark-gfm": "^4.0.1",
-    "zustand": "^5.0.16"
+    "sharp": "^0.34.2"
   },
   "devDependencies": {
-    "@tailwindcss/postcss": "4.1.17",
-    "@types/node": "22.19.15",
-    "@types/pg": "8.18.0",
-    "@types/react": "19.2.14",
-    "@types/react-dom": "19.2.3",
-    "drizzle-kit": "0.31.10",
-    "eslint": "9.39.4",
-    "eslint-config-next": "16.2.6",
-    "postcss": "8.5.8",
-    "tailwindcss": "4.1.17",
-    "typescript": "5.9.3"
+    "@tailwindcss/vite": "^4.1.7",
+    "@types/node": "^22.15.18",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "chokidar": "^4.0.3",
+    "electron": "^35.2.1",
+    "electron-builder": "^26.0.12",
+    "esbuild": "^0.25.4",
+    "exifr": "^7.1.3",
+    "immer": "^11.0.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-virtuoso": "^4.12.5",
+    "tailwindcss": "^4.1.7",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "zustand": "^5.0.3"
   }
 }

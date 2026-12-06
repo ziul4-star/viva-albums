@@ -1,6 +1,5 @@
-// Layout engine — §4.2–§4.6 of docs/CONTEXTO_PROJETO.md (v2).
-// Everything is computed in millimetres and normalized to the trim at the very end (§0.4).
-// Deterministic: no randomness (invariant I7).
+// Layout engine — guillotine trees + exact affine model + SmartAlbums full-spread/page presets (~F).
+// Everything is computed in millimetres and normalized to the trim at the end.
 import type { Crop, CropMode, FaceRect, Rect, ScoreWeights } from './types';
 import {
   type Area,
@@ -16,7 +15,7 @@ import {
 export interface LayoutPhoto {
   aspect: number;
   faces?: FaceRect[];
-  seq: number; // chronological rank inside the spread
+  seq: number;
 }
 
 export interface LayoutParams {
@@ -49,7 +48,7 @@ export interface ScoreTerms {
 
 export interface LayoutCandidate {
   key: string;
-  frames: CandidateFrame[]; // sorted by photo index
+  frames: CandidateFrame[];
   score: number;
   terms: ScoreTerms;
 }
@@ -59,12 +58,21 @@ export interface GenerateResult {
   relaxed: boolean;
 }
 
-/** §4.3 initial weights [DEC] — calibrate with photographers. */
-export const WEIGHTS: ScoreWeights = { fold: 10, crop: 3, empty: 1.5, imbalance: 1, nearFold: 1, variance: 0.5, order: 0.5 };
-const FILLS = [0, 0.5, 1] as const;
+export type FillMode = 0 | 0.5 | 1 | 'F';
+
+export const WEIGHTS: ScoreWeights = {
+  fold: 10,
+  crop: 3,
+  empty: 1.5,
+  imbalance: 1,
+  nearFold: 1,
+  variance: 0.5,
+  order: 0.5,
+};
+const FILLS: readonly FillMode[] = ['F', 1, 0.5, 0];
 
 // ---------------------------------------------------------------------------
-// Trees: canonical n-ary guillotine trees with alternating orientation (§4.2.4)
+// Trees: canonical n-ary guillotine trees with alternating orientation
 // ---------------------------------------------------------------------------
 
 const treeMemo = new Map<string, Tree[]>();
@@ -102,7 +110,6 @@ function canonicalTrees(lo: number, hi: number, forbid: 'V' | 'H' | null): Tree[
   return res;
 }
 
-/** Number of distinct layouts for n photos in fixed order = large Schröder S(n−1). */
 export function canonicalTreeCount(n: number): number {
   return canonicalTrees(0, n, null).length;
 }
@@ -126,7 +133,6 @@ function compositionsInto(n: number, parts: number, max: number): number[][] {
   return out;
 }
 
-/** Restricted families for n ≥ 7: rows H(V…) and columns V(H…), ≤ 4 groups of ≤ 5. */
 function rowColTrees(n: number): Tree[] {
   const res: Tree[] = [];
   for (const [outer, inner] of [
@@ -204,18 +210,40 @@ function leaves(t: Tree, out: number[] = []): number[] {
   return out;
 }
 
+export function flipTreeHorizontal(t: Tree): Tree {
+  if (t.t === 'L') return t;
+  const children = t.c.map(flipTreeHorizontal);
+  return { t: t.t, c: t.t === 'V' ? children.reverse() : children };
+}
+
+export function flipTreeVertical(t: Tree): Tree {
+  if (t.t === 'L') return t;
+  const children = t.c.map(flipTreeVertical);
+  return { t: t.t, c: t.t === 'H' ? children.reverse() : children };
+}
+
 // ---------------------------------------------------------------------------
-// treeKey grammar (§4.2.7)
+// treeKey grammar
 // ---------------------------------------------------------------------------
 
-type Struct = { kind: 'tree'; tree: Tree } | { kind: 'pages'; left: Tree | null; right: Tree | null };
+export type Align = 'C' | 'L' | 'R';
+export type Struct = { kind: 'tree'; tree: Tree } | { kind: 'pages'; left: Tree | null; right: Tree | null };
 
-export function parseKey(key: string): { struct: Struct; fill: number; align: Align } | null {
+export function parseKey(key: string): { struct: Struct; fill: FillMode; align: Align } | null {
   const [s, tail] = key.split('~');
   const [fillPart, alignPart] = (tail ?? '1').split('@');
-  const fill = Number(fillPart);
+  const fill: FillMode | null =
+    fillPart === 'F'
+      ? 'F'
+      : fillPart === '0'
+        ? 0
+        : fillPart === '0.5'
+          ? 0.5
+          : fillPart === '1'
+            ? 1
+            : null;
   const align: Align = alignPart === 'L' ? 'L' : alignPart === 'R' ? 'R' : 'C';
-  if (!s || !Number.isFinite(fill)) return null;
+  if (!s || fill === null) return null;
   let pos = 0;
   const parseTree = (): Tree | null => {
     const ch = s[pos];
@@ -263,12 +291,22 @@ export function parseKey(key: string): { struct: Struct; fill: number; align: Al
   return { struct: { kind: 'tree', tree }, fill, align };
 }
 
-function fillStr(f: number): string {
-  return f === 0 ? '0' : f === 1 ? '1' : '0.5';
+export function serializeKey(struct: Struct, fill: FillMode, align: Align = 'C'): string {
+  const fStr = fill === 'F' ? 'F' : fill === 0 ? '0' : fill === 1 ? '1' : '0.5';
+  if (struct.kind === 'pages') {
+    const l = struct.left ? treeToString(struct.left) : '-';
+    const r = struct.right ? treeToString(struct.right) : '-';
+    return `P[${l}|${r}]~${fStr}`;
+  }
+  return `${treeToString(struct.tree)}~${fStr}${align === 'C' ? '' : `@${align}`}`;
+}
+
+function fillStr(f: FillMode): string {
+  return f === 'F' ? 'F' : f === 0 ? '0' : f === 1 ? '1' : '0.5';
 }
 
 // ---------------------------------------------------------------------------
-// Affine model (§4.2.1) + controlled fill (§4.2.2)
+// Affine model + controlled fill + full-area fill (~F)
 // ---------------------------------------------------------------------------
 
 interface Aff {
@@ -350,11 +388,15 @@ function solveTree(t: Tree, x: number, y: number, w: number, h: number, asp: num
   return true;
 }
 
-export type Align = 'C' | 'L' | 'R';
-
-function solveInArea(t: Tree, area: Area, fill: number, asp: number[], s: number, align: Align = 'C'): Box[] | null {
+function solveInArea(t: Tree, area: Area, fill: number, asp: number[], s: number, align: Align = 'C', fullArea = false): Box[] | null {
+  if (area.w <= 0 || area.h <= 0) return null;
+  if (fullArea) {
+    const out: Box[] = [];
+    if (!solveTree(t, area.x, area.y, area.w, area.h, asp, s, out)) return null;
+    return out;
+  }
   const { a, b } = affine(t, asp, s);
-  if (!(a > 0) || area.w <= 0 || area.h <= 0) return null;
+  if (!(a > 0)) return null;
   let w0: number;
   let h0: number;
   if (a * area.h + b <= area.w) {
@@ -379,7 +421,6 @@ function maxCrop(boxes: Box[], asp: number[]): number {
   return m;
 }
 
-/** t* = largest t with max(cropLoss) ≤ maxCropLoss (binary search, 8 iterations). */
 function findTStar(t: Tree, area: Area, asp: number[], s: number, maxCL: number): number {
   const full = solveInArea(t, area, 1, asp, s);
   if (full && maxCrop(full, asp) <= maxCL + 1e-9) return 1;
@@ -394,18 +435,19 @@ function findTStar(t: Tree, area: Area, asp: number[], s: number, maxCL: number)
   return lo;
 }
 
-function pageAreas(g: CanvasGeometry): { left: Area; right: Area } {
-  const s = g.spacing;
-  const leftW = g.pageW - s / 2 - g.area.x;
-  const rightX = g.pageW + s / 2;
+export function pageAreas(g: CanvasGeometry): { left: Area; right: Area } {
+  const innerGapHalf =
+    g.symmetricPageMargin && (g.outerMargin ?? 0) > 0 ? Math.max(g.spacing / 2, g.outerMargin ?? 0) : g.spacing / 2;
+  const leftW = Math.max(10, g.pageW - innerGapHalf - g.area.x);
+  const rightX = g.pageW + innerGapHalf;
   return {
     left: { x: g.area.x, y: g.area.y, w: leftW, h: g.area.h },
-    right: { x: rightX, y: g.area.y, w: g.area.x + g.area.w - rightX, h: g.area.h },
+    right: { x: rightX, y: g.area.y, w: Math.max(10, g.area.x + g.area.w - rightX), h: g.area.h },
   };
 }
 
 // ---------------------------------------------------------------------------
-// Auto crop (§4.6)
+// Auto crop
 // ---------------------------------------------------------------------------
 
 export function autoCrop(
@@ -449,7 +491,7 @@ export function autoCrop(
       for (const f of faces) {
         const r = projectFace(f, rect, win);
         if (!r) {
-          cost += 2 * f.confidence; // face cropped out entirely
+          cost += 2 * f.confidence;
           continue;
         }
         const ov = Math.max(0, Math.min(r.x + r.w, f1) - Math.max(r.x, f0));
@@ -466,7 +508,7 @@ export function autoCrop(
 }
 
 // ---------------------------------------------------------------------------
-// Scoring (§4.3)
+// Scoring
 // ---------------------------------------------------------------------------
 
 function aspectOf(rect: Rect, g: CanvasGeometry) {
@@ -536,7 +578,6 @@ export function scoreFrames(
     variance = Math.min(1, sd / Math.max(1e-12, mean));
   }
 
-  // Empty space, discounting the unavoidable gaps between photos (v2).
   const A = g.area;
   let covered = 0;
   let gaps = 0;
@@ -555,7 +596,6 @@ export function scoreFrames(
   }
   const empty = clamp(1 - (covered + gaps) / Math.max(1e-9, A.w * A.h), 0, 1);
 
-  // Narrative order: page, then top (5% tolerance), then x.
   const sorted = frames.slice().sort((a, b) => {
     const pa = g.kind === 'spread' && a.rect.x + a.rect.w / 2 >= g.foldX ? 1 : 0;
     const pb = g.kind === 'spread' && b.rect.x + b.rect.w / 2 >= g.foldX ? 1 : 0;
@@ -574,7 +614,13 @@ export function scoreFrames(
 
 export function weightedScore(t: ScoreTerms, W: ScoreWeights = WEIGHTS): number {
   return (
-    W.fold * t.fold + W.crop * t.crop + W.empty * t.empty + W.imbalance * t.imbalance + W.nearFold * t.nearFold + W.variance * t.variance + W.order * t.order
+    W.fold * t.fold +
+    W.crop * t.crop +
+    W.empty * t.empty +
+    W.imbalance * t.imbalance +
+    W.nearFold * t.nearFold +
+    W.variance * t.variance +
+    W.order * t.order
   );
 }
 
@@ -604,7 +650,6 @@ function framesFromBoxes(
   return out;
 }
 
-/** Hard constraint: a confident face fully inside the fold band discards the candidate. */
 function faceFullyInFold(frames: CandidateFrame[], photos: LayoutPhoto[], g: CanvasGeometry): boolean {
   if (g.kind !== 'spread') return false;
   const band = g.foldBandMM / g.trimW;
@@ -634,7 +679,7 @@ interface Component {
 function buildCandidate(
   comps: Component[],
   key: string,
-  fill: number,
+  fill: FillMode,
   photos: LayoutPhoto[],
   params: LayoutParams,
   enforce: boolean,
@@ -642,15 +687,24 @@ function buildCandidate(
 ): LayoutCandidate | null {
   const asp = photos.map((p) => p.aspect);
   const s = params.geometry.spacing;
+  const isFullArea = fill === 'F';
+  const numFill = isFullArea ? 1 : fill;
   const boxes: Box[] = [];
   for (const c of comps) {
-    const b = solveInArea(c.tree, c.area, fill * c.tStar, asp, s, c.align ?? 'C');
+    const b = solveInArea(c.tree, c.area, numFill * c.tStar, asp, s, c.align ?? 'C', isFullArea);
     if (!b) return null;
     boxes.push(...b);
   }
-  const frames = framesFromBoxes(boxes, photos, params, enforce, maxCL);
+  // For full-area (~F) templates, we only enforce minFrameMM (cropping to fill the spread/page is expected)
+  const effectiveEnforceCrop = isFullArea ? false : enforce;
+  const frames = framesFromBoxes(boxes, photos, params, effectiveEnforceCrop, maxCL);
   if (!frames) return null;
-  if (enforce && faceFullyInFold(frames, photos, params.geometry)) return null;
+  if (isFullArea) {
+    for (const b of boxes) {
+      if (b.w < params.minFrameMM - 1e-6 || b.h < params.minFrameMM - 1e-6) return null;
+    }
+  }
+  if (effectiveEnforceCrop && faceFullyInFold(frames, photos, params.geometry)) return null;
   const { score, terms } = scoreFrames(frames, photos, params.geometry, params.hero, params.weights ?? WEIGHTS);
   return { key, frames, score, terms };
 }
@@ -677,7 +731,7 @@ function enumerate(photos: LayoutPhoto[], params: LayoutParams, maxCL: number, e
     if (c) out.push(c);
   };
 
-  // Strategy A+B: whole-canvas trees (rows/justified are depth-2 trees).
+  // Strategy A+B: whole-spread trees
   const trees = treesFor(n);
   const perms = allowedPerms(n);
   for (const base of trees) {
@@ -685,14 +739,18 @@ function enumerate(photos: LayoutPhoto[], params: LayoutParams, maxCL: number, e
       const tree = relabel(base, perm);
       const tStar = findTStar(tree, g.area, asp, s, maxCL);
       const str = treeToString(tree);
-      const fills = tStar < 1e-3 ? [0] : FILLS;
-      // Off-centre placement lets a centred face escape the fold (cover-fit cannot shift it).
-      const aligns: Align[] = n <= 3 && g.kind === 'spread' ? ['C', 'L', 'R'] : ['C'];
-      for (const f of fills)
-        for (const al of aligns)
+      const fills: FillMode[] = tStar < 1e-3 ? ['F', 0] : [...FILLS];
+      const aligns: Align[] = n <= 3 ? ['C', 'L', 'R'] : ['C'];
+      for (const f of fills) {
+        const useAligns = f === 'F' ? (['C'] as Align[]) : aligns;
+        const area =
+          f === 'F' && n === 1 && tree.t === 'L' && g.panoramicFullBleed !== false
+            ? { x: 0, y: 0, w: g.trimW, h: g.trimH }
+            : g.area;
+        for (const al of useAligns) {
           push(
             buildCandidate(
-              [{ tree, area: g.area, tStar, align: al }],
+              [{ tree, area, tStar, align: al }],
               `${str}~${fillStr(f)}${al === 'C' ? '' : `@${al}`}`,
               f,
               photos,
@@ -701,47 +759,73 @@ function enumerate(photos: LayoutPhoto[], params: LayoutParams, maxCL: number, e
               maxCL,
             ),
           );
+        }
+      }
     }
   }
 
-  // Strategy C: page split (spreads only).
-  if (g.kind === 'spread') {
-    const { left, right } = pageAreas(g);
-    if (left.w > params.minFrameMM && right.w > params.minFrameMM) {
-      if (n === 1) {
-        const tree: Tree = { t: 'L', i: 0 };
-        const tl = findTStar(tree, left, asp, s, maxCL);
-        const tr = findTStar(tree, right, asp, s, maxCL);
-        for (const f of FILLS) {
-          push(buildCandidate([{ tree, area: left, tStar: tl }], `P[0|-]~${fillStr(f)}`, f, photos, params, enforce, maxCL));
-          push(buildCandidate([{ tree, area: right, tStar: tr }], `P[-|0]~${fillStr(f)}`, f, photos, params, enforce, maxCL));
-        }
-      } else {
-        const ks = n >= 7 ? range(Math.max(1, Math.floor(n / 2) - 1), Math.min(n - 1, Math.ceil(n / 2) + 1) + 1) : range(1, n);
-        for (const k of ks) {
-          const leftOpts = sideOptions(range(0, k), left, photos, params, maxCL);
-          const rightOpts = sideOptions(range(k, n), right, photos, params, maxCL);
-          for (const lo of leftOpts) {
-            for (const ro of rightOpts) {
-              const keyBase = `P[${treeToString(lo.tree)}|${treeToString(ro.tree)}]`;
-              for (const f of FILLS) {
-                push(
-                  buildCandidate(
-                    [
-                      { tree: lo.tree, area: left, tStar: lo.tStar },
-                      { tree: ro.tree, area: right, tStar: ro.tStar },
-                    ],
-                    `${keyBase}~${fillStr(f)}`,
-                    f,
-                    photos,
-                    params,
-                    enforce,
-                    maxCL,
-                  ),
-                );
-              }
+  // Strategy C: page split (left | right)
+  const { left, right } = pageAreas(g);
+  if (left.w > params.minFrameMM && right.w > params.minFrameMM) {
+    if (n === 1) {
+      const tree: Tree = { t: 'L', i: 0 };
+      const tl = findTStar(tree, left, asp, s, maxCL);
+      const tr = findTStar(tree, right, asp, s, maxCL);
+      for (const f of FILLS) {
+        push(buildCandidate([{ tree, area: left, tStar: tl }], `P[0|-]~${fillStr(f)}`, f, photos, params, enforce, maxCL));
+        push(buildCandidate([{ tree, area: right, tStar: tr }], `P[-|0]~${fillStr(f)}`, f, photos, params, enforce, maxCL));
+      }
+    } else {
+      const ks = n >= 7 ? range(Math.max(1, Math.floor(n / 2) - 1), Math.min(n - 1, Math.ceil(n / 2) + 1) + 1) : range(1, n);
+      for (const k of ks) {
+        const leftOpts = sideOptions(range(0, k), left, photos, params, maxCL);
+        const rightOpts = sideOptions(range(k, n), right, photos, params, maxCL);
+        for (const lo of leftOpts) {
+          for (const ro of rightOpts) {
+            const keyBase = `P[${treeToString(lo.tree)}|${treeToString(ro.tree)}]`;
+            for (const f of FILLS) {
+              push(
+                buildCandidate(
+                  [
+                    { tree: lo.tree, area: left, tStar: lo.tStar },
+                    { tree: ro.tree, area: right, tStar: ro.tStar },
+                  ],
+                  `${keyBase}~${fillStr(f)}`,
+                  f,
+                  photos,
+                  params,
+                  enforce,
+                  maxCL,
+                ),
+              );
             }
           }
+        }
+      }
+
+      // Explicit SmartAlbums page-split swap for n = 2 (P[1|0]~F) & 2+1 full-page templates for n = 3
+      if (n === 2) {
+        const t0: Tree = { t: 'L', i: 0 };
+        const t1: Tree = { t: 'L', i: 1 };
+        push(
+          buildCandidate(
+            [
+              { tree: t1, area: left, tStar: 1 },
+              { tree: t0, area: right, tStar: 1 },
+            ],
+            'P[1|0]~F',
+            'F',
+            photos,
+            params,
+            enforce,
+            maxCL,
+          ),
+        );
+      } else if (n === 3) {
+        const keys3 = ['P[H(0,1)|2]~F', 'P[V(0,1)|2]~F', 'P[0|H(1,2)]~F', 'P[0|V(1,2)]~F', 'P[H(1,2)|0]~F', 'P[2|H(0,1)]~F'];
+        for (const k3 of keys3) {
+          const cand = resolveKey(k3, photos, params);
+          push(cand);
         }
       }
     }
@@ -782,11 +866,26 @@ function sideOptions(indices: number[], area: Area, photos: LayoutPhoto[], param
 // ---------------------------------------------------------------------------
 
 const cache = new Map<string, GenerateResult>();
-const CACHE_MAX = 96;
+const CACHE_MAX = 128;
 
 function signature(photos: LayoutPhoto[], params: LayoutParams, limit: number): string {
   const g = params.geometry;
-  const geo = [g.kind, g.trimW, g.trimH, g.area.x, g.area.y, g.area.w, g.area.h, g.pageW, g.spacing, g.foldBandMM, g.foldSeverity]
+  const geo = [
+    g.kind,
+    g.trimW,
+    g.trimH,
+    g.area.x,
+    g.area.y,
+    g.area.w,
+    g.area.h,
+    g.pageW,
+    g.spacing,
+    g.foldBandMM,
+    g.foldSeverity,
+    g.outerMargin ?? 0,
+    g.symmetricPageMargin ? 1 : 0,
+    g.panoramicFullBleed !== false ? 1 : 0,
+  ]
     .map((v) => (typeof v === 'number' ? v.toFixed(3) : v))
     .join(',');
   const ph = photos
@@ -802,8 +901,7 @@ function signature(photos: LayoutPhoto[], params: LayoutParams, limit: number): 
   return `${geo}|${params.maxCropLoss}|${params.minFrameMM}|${params.hero ? 1 : 0}|${params.cropMode ?? 'face'}|${limit}|${ws}|${ph}`;
 }
 
-/** Generates up to `limit` deduplicated candidates sorted by score (lower = better). */
-export function generateCandidates(photos: LayoutPhoto[], params: LayoutParams, limit = 12): GenerateResult {
+export function generateCandidates(photos: LayoutPhoto[], params: LayoutParams, limit = 16): GenerateResult {
   if (photos.length === 0) return { candidates: [], relaxed: false };
   const sig = signature(photos, params, limit);
   const hit = cache.get(sig);
@@ -819,12 +917,15 @@ export function generateCandidates(photos: LayoutPhoto[], params: LayoutParams, 
     all = enumerate(photos, params, Math.max(0.5, params.maxCropLoss), true);
   }
   if (all.length === 0) {
-    // Last resort: unconstrained justified grid — the user never ends up without a layout.
     const tree = gridTree(photos.length);
+    const area =
+      photos.length === 1 && tree.t === 'L' && params.geometry.panoramicFullBleed !== false
+        ? { x: 0, y: 0, w: params.geometry.trimW, h: params.geometry.trimH }
+        : params.geometry.area;
     const c = buildCandidate(
-      [{ tree, area: params.geometry.area, tStar: 1 }],
-      `${treeToString(tree)}~1`,
-      1,
+      [{ tree, area, tStar: 1 }],
+      `${treeToString(tree)}~F`,
+      'F',
       photos,
       params,
       false,
@@ -848,7 +949,6 @@ export function generateCandidates(photos: LayoutPhoto[], params: LayoutParams, 
   return res;
 }
 
-/** Deterministic re-resolve of a treeKey with new geometry (§4.5). Null if invalid. */
 export function resolveKey(key: string, photos: LayoutPhoto[], params: LayoutParams): LayoutCandidate | null {
   const parsed = parseKey(key);
   if (!parsed) return null;
@@ -862,24 +962,32 @@ export function resolveKey(key: string, photos: LayoutPhoto[], params: LayoutPar
   if (ids.length !== n || ids.some((v, k) => v !== k)) return null;
   const maxCL = params.maxCropLoss;
   if (struct.kind === 'tree') {
-    const tStar = findTStar(struct.tree, g.area, asp, s, maxCL);
-    return buildCandidate([{ tree: struct.tree, area: g.area, tStar, align }], key, fill, photos, params, true, maxCL);
+    const useFullBleed = fill === 'F' && n === 1 && struct.tree.t === 'L' && g.panoramicFullBleed !== false;
+    const area = useFullBleed ? { x: 0, y: 0, w: g.trimW, h: g.trimH } : g.area;
+    const tStar = fill === 'F' ? 1 : findTStar(struct.tree, area, asp, s, maxCL);
+    return buildCandidate([{ tree: struct.tree, area, tStar, align }], key, fill, photos, params, true, maxCL);
   }
-  if (g.kind !== 'spread') return null;
   const { left, right } = pageAreas(g);
   const comps: Component[] = [];
-  if (struct.left) comps.push({ tree: struct.left, area: left, tStar: findTStar(struct.left, left, asp, s, maxCL) });
-  if (struct.right) comps.push({ tree: struct.right, area: right, tStar: findTStar(struct.right, right, asp, s, maxCL) });
+  if (struct.left) comps.push({ tree: struct.left, area: left, tStar: fill === 'F' ? 1 : findTStar(struct.left, left, asp, s, maxCL) });
+  if (struct.right) comps.push({ tree: struct.right, area: right, tStar: fill === 'F' ? 1 : findTStar(struct.right, right, asp, s, maxCL) });
   return buildCandidate(comps, key, fill, photos, params, true, maxCL);
 }
 
 export function describeKey(key: string): string {
   const parsed = parseKey(key);
   if (!parsed) return key;
-  const fill = parsed.fill === 0 ? 'encaixe exato' : parsed.fill === 1 ? 'preenchido' : 'meio-termo';
+  const fill =
+    parsed.fill === 'F'
+      ? 'página cheia'
+      : parsed.fill === 0
+        ? 'encaixe exato'
+        : parsed.fill === 1
+          ? 'preenchido'
+          : 'equilibrado';
   if (parsed.struct.kind === 'pages') return `Por página · ${fill}`;
   const t = parsed.struct.tree;
-  const shape = t.t === 'L' ? 'Foto única' : t.t === 'V' ? 'Colunas' : 'Linhas';
+  const shape = t.t === 'L' ? 'Panorâmica' : t.t === 'V' ? 'Colunas' : 'Linhas';
   const al = parsed.align === 'L' ? ' · à esquerda' : parsed.align === 'R' ? ' · à direita' : '';
   return `${shape} · ${fill}${al}`;
 }

@@ -1,33 +1,22 @@
-'use client';
-import { memo, useState, type CSSProperties, type ReactNode } from 'react';
-import type { CanvasGeometrySnapshot, FaceRect, Frame, ImageSource, Spread } from '@/lib/album/types';
-import { cropWindow, imageSrc, projectFace, type PreviewLevel } from '@/lib/album/geometry';
-import { healServerPreviewFromElement } from '@/lib/album/export';
+import { memo, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { GripHorizontal } from 'lucide-react';
+import type { FaceRect, Frame, ImageAsset, PhotoAdjustments, Spread } from '@/lib/album/types';
+import { type CanvasGeometry, cropWindow, imageSrc, projectFace, type PreviewLevel } from '@/lib/album/geometry';
+import { buildSvgFilterTables, hasPhotoAdjustments } from '@/lib/album/colorAdjust';
 
-export const DND_IMAGES = 'application/x-lamina-images';
-export const DND_SPREAD = 'application/x-lamina-spread';
+export const DND_IMAGES = 'application/x-viva-images';
+export const DND_SPREAD = 'application/x-viva-spread';
+export const DND_FRAME = 'application/x-viva-frame';
 
 export interface ViewImage {
+  id: string;
+  fileName: string;
+  filePath: string;
   aspect: number;
   fingerprint: string;
-  source: ImageSource;
+  previewVersion: number;
   faces?: FaceRect[];
-}
-
-export interface ViewGeometry extends CanvasGeometrySnapshot {
-  bleed?: number;
-  safeZoneMM?: number;
-  spineMM?: number;
-  hingeMM?: number;
-  frontX?: number;
-  pageW?: number;
-}
-
-export interface SpreadOverlays {
-  bleed?: boolean;
-  safe?: boolean;
-  fold?: boolean;
-  faces?: boolean;
+  adjustments?: PhotoAdjustments;
 }
 
 export function readDragIds(e: React.DragEvent): string[] {
@@ -40,22 +29,51 @@ export function readDragIds(e: React.DragEvent): string[] {
   }
 }
 
+export interface DraggedFramePayload {
+  spreadId: string;
+  frameId: string;
+  imageId?: string;
+}
+
+export function readDragFrame(e: React.DragEvent): DraggedFramePayload | null {
+  try {
+    const raw = e.dataTransfer.getData(DND_FRAME);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<DraggedFramePayload>;
+    return parsed.spreadId && parsed.frameId ? { spreadId: parsed.spreadId, frameId: parsed.frameId, imageId: parsed.imageId } : null;
+  } catch {
+    return null;
+  }
+}
+
 export const hasImageDrag = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes(DND_IMAGES);
+export const hasFrameDrag = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes(DND_FRAME);
 
 interface Props {
   spread: Spread;
-  geometry: ViewGeometry;
-  images: Record<string, ViewImage | undefined>;
+  geometry: CanvasGeometry;
+  images: Record<string, ImageAsset | ViewImage | undefined>;
   background?: string;
   level?: PreviewLevel;
-  overlays?: SpreadOverlays;
+  showFold?: boolean;
+  frameBorderMM?: number;
+  frameBorderColor?: string;
+  panoramicFullBleed?: boolean;
   selectedFrameId?: string | null;
+  cutFrameId?: string | null;
+  bypassAdjustImageId?: string | null;
+  interactiveFrames?: boolean;
   className?: string;
   style?: CSSProperties;
   dropEnabled?: boolean;
   onFrameClick?: (frame: Frame, e: React.MouseEvent) => void;
+  onFrameDoubleClick?: (frame: Frame, e: React.MouseEvent) => void;
+  onFrameContextMenu?: (frame: Frame, e: React.MouseEvent) => void;
   onBackgroundClick?: (pos: { x: number; y: number }, e: React.MouseEvent) => void;
   onDropFrame?: (frame: Frame, ids: string[]) => void;
+  onSwapFrames?: (sourceFrameId: string, targetFrameId: string) => void;
+  onCrossSpreadSwap?: (source: DraggedFramePayload, targetFrame: Frame) => void;
+  onCrossSpreadMove?: (source: DraggedFramePayload) => void;
   onDropSpread?: (ids: string[]) => void;
   onFramePointerDown?: (frame: Frame, e: React.PointerEvent<HTMLDivElement>) => void;
   onFrameWheel?: (frame: Frame, e: React.WheelEvent<HTMLDivElement>) => void;
@@ -70,19 +88,21 @@ function FrameViewImpl({
   g,
   img,
   level,
-  showFaces,
+  borderPx,
   selected,
   hover,
+  filterId,
   props,
   setHover,
 }: {
   frame: Frame;
-  g: ViewGeometry;
-  img: ViewImage | undefined;
+  g: CanvasGeometry;
+  img: ImageAsset | ViewImage | undefined;
   level: PreviewLevel;
-  showFaces: boolean;
+  borderPx: number;
   selected: boolean;
   hover: boolean;
+  filterId?: string;
   props: Props;
   setHover: (id: string | null) => void;
 }) {
@@ -92,25 +112,66 @@ function FrameViewImpl({
   const aF = (frame.rect.w * g.trimW) / Math.max(1e-9, frame.rect.h * g.trimH);
   const win = img ? cropWindow(frame.crop, img.aspect, aF) : null;
   const band = g.foldBandMM / g.trimW;
+  const isFullBleedPanoramic =
+    props.spread.frames.length === 1 &&
+    props.panoramicFullBleed !== false &&
+    frame.rect.x <= 1e-4 &&
+    frame.rect.y <= 1e-4 &&
+    frame.rect.w >= 1 - 2e-4 &&
+    frame.rect.h >= 1 - 2e-4;
+
+  // When frame is selected, user can Pan directly via pointer drag; when unselected, dragging swaps frames
+  const canDragSwap = Boolean(props.interactiveFrames && !selected && frame.imageId);
+  const isCut = props.cutFrameId === frame.id;
+
   return (
     <div
       data-frame={frame.id}
-      className="absolute overflow-hidden bg-neutral-300"
-      style={{ left: pct(frame.rect.x), top: pct(frame.rect.y), width: pct(frame.rect.w), height: pct(frame.rect.h) }}
+      draggable={canDragSwap}
+      onDragStart={
+        canDragSwap
+          ? (e) => {
+              e.stopPropagation();
+              e.dataTransfer.setData(
+                DND_FRAME,
+                JSON.stringify({ spreadId: props.spread.id, frameId: frame.id, imageId: frame.imageId }),
+              );
+              e.dataTransfer.effectAllowed = 'move';
+            }
+          : undefined
+      }
+      className={`absolute overflow-hidden bg-neutral-300 ${selected ? 'cursor-move' : props.interactiveFrames ? 'cursor-pointer' : ''}`}
+      style={{
+        left: pct(frame.rect.x),
+        top: pct(frame.rect.y),
+        width: pct(frame.rect.w),
+        height: pct(frame.rect.h),
+      }}
       onClick={(e) => {
         if (!props.onFrameClick) return;
         e.stopPropagation();
         props.onFrameClick(frame, e);
+      }}
+      onDoubleClick={(e) => {
+        if (!props.onFrameDoubleClick) return;
+        e.stopPropagation();
+        props.onFrameDoubleClick(frame, e);
+      }}
+      onContextMenu={(e) => {
+        if (!props.onFrameContextMenu) return;
+        e.preventDefault();
+        e.stopPropagation();
+        props.onFrameContextMenu(frame, e);
       }}
       onPointerDown={props.onFramePointerDown ? (e) => props.onFramePointerDown?.(frame, e) : undefined}
       onWheel={props.onFrameWheel ? (e) => props.onFrameWheel?.(frame, e) : undefined}
       onDragOver={
         props.dropEnabled
           ? (e) => {
-              if (!hasImageDrag(e)) return;
+              if (!hasImageDrag(e) && !hasFrameDrag(e)) return;
               e.preventDefault();
               e.stopPropagation();
-              e.dataTransfer.dropEffect = 'copy';
+              e.dataTransfer.dropEffect = hasFrameDrag(e) ? 'move' : 'copy';
               setHover(frame.id);
             }
           : undefined
@@ -122,6 +183,19 @@ function FrameViewImpl({
               e.preventDefault();
               e.stopPropagation();
               setHover(null);
+              const frameDrag = readDragFrame(e);
+              if (frameDrag) {
+                if (frameDrag.spreadId === props.spread.id) {
+                  if (frameDrag.frameId !== frame.id) {
+                    props.onSwapFrames?.(frameDrag.frameId, frame.id);
+                  }
+                } else if (props.onCrossSpreadSwap) {
+                  props.onCrossSpreadSwap(frameDrag, frame);
+                } else {
+                  props.onCrossSpreadMove?.(frameDrag);
+                }
+                return;
+              }
               const ids = readDragIds(e);
               if (ids.length) props.onDropFrame?.(frame, ids);
             }
@@ -129,37 +203,36 @@ function FrameViewImpl({
       }
     >
       {img && win && !broken ? (
-        // eslint-disable-next-line @next/next/no-img-element
         <img
           src={imageSrc(img, effectiveLevel)}
           alt=""
           draggable={false}
           loading="lazy"
           decoding="async"
-          onLoad={(e) => {
-            if (img.source.kind === 'upload') {
-              healServerPreviewFromElement(img.fingerprint, e.currentTarget);
-            }
-          }}
           onError={() => setFallbackStep((s) => s + 1)}
           className="pointer-events-none absolute max-w-none select-none"
-          style={{ width: pct(1 / win.w), height: pct(1 / win.h), left: pct(-win.x / win.w), top: pct(-win.y / win.h) }}
+          style={{
+            width: pct(1 / win.w),
+            height: pct(1 / win.h),
+            left: pct(-win.x / win.w),
+            top: pct(-win.y / win.h),
+            filter: filterId ? `url(#${filterId})` : undefined,
+          }}
         />
       ) : (
         <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-neutral-200 to-neutral-400 text-[10px] text-neutral-600">
-          {img ? 'prévia indisponível' : 'vazio'}
+          {img ? 'arquivo ausente' : 'vazio'}
         </div>
       )}
-      {showFaces && img?.faces && win
+      {img?.faces && win
         ? img.faces.map((face, k) => {
-            const onFold = (() => {
-              const r = projectFace(face, frame.rect, win);
-              return !!r && r.x < g.foldX + band / 2 && r.x + r.w > g.foldX - band / 2;
-            })();
+            const r = projectFace(face, frame.rect, win);
+            const onFold = !!r && r.x < g.foldX + band / 2 && r.x + r.w > g.foldX - band / 2;
+            if (!onFold) return null;
             return (
               <div
                 key={k}
-                className={`pointer-events-none absolute border-2 ${onFold ? 'border-red-500' : 'border-yellow-300'}`}
+                className="pointer-events-none absolute border-2 border-red-500"
                 style={{
                   left: pct((face.x - win.x) / win.w),
                   top: pct((face.y - win.y) / win.h),
@@ -170,26 +243,104 @@ function FrameViewImpl({
             );
           })
         : null}
-      {hover ? <div className="pointer-events-none absolute inset-0 bg-sky-400/30 ring-2 ring-inset ring-sky-300" /> : null}
+      {borderPx > 0 && img && win && !broken && !isFullBleedPanoramic ? (
+        <div
+          className="pointer-events-none absolute inset-0"
+          style={{
+            boxShadow: `inset 0 0 0 ${borderPx}px ${props.frameBorderColor || '#ffffff'}`,
+          }}
+        />
+      ) : null}
+      {hover ? <div className="pointer-events-none absolute inset-0 bg-sky-400/25 ring-2 ring-inset ring-sky-300" /> : null}
       {selected ? <div className="pointer-events-none absolute inset-0 ring-2 ring-inset ring-amber-400" /> : null}
+      {isCut ? (
+        <>
+          <div className="pointer-events-none absolute inset-0 border-2 border-dashed border-cyan-400 bg-cyan-500/10" />
+          <div className="pointer-events-none absolute bottom-1.5 left-1.5 z-10 rounded bg-cyan-500/95 px-1.5 py-0.5 text-[10px] font-semibold text-neutral-950 shadow">
+            Recortada (Ctrl+V)
+          </div>
+        </>
+      ) : null}
+      {props.interactiveFrames && selected && frame.imageId ? (
+        <div
+          draggable={true}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          onDragStart={(e) => {
+            e.stopPropagation();
+            e.dataTransfer.setData(
+              DND_FRAME,
+              JSON.stringify({ spreadId: props.spread.id, frameId: frame.id, imageId: frame.imageId }),
+            );
+            e.dataTransfer.effectAllowed = 'move';
+          }}
+          title="Arrastar foto para outra lâmina"
+          className="absolute right-1.5 top-1.5 z-20 flex cursor-grab items-center gap-1 rounded bg-neutral-950/85 px-1.5 py-0.5 text-[10px] font-medium text-amber-300 shadow ring-1 ring-amber-400/60 hover:bg-neutral-900 active:cursor-grabbing"
+        >
+          <GripHorizontal className="h-3 w-3" />
+          <span>Mover</span>
+        </div>
+      ) : null}
       {props.renderFrameBadge?.(frame)}
     </div>
   );
 }
 
 function SpreadViewImpl(props: Props) {
-  const { spread, geometry: g, images, overlays = {}, level = 1 } = props;
+  const { spread, geometry: g, images, showFold = true, level = 1 } = props;
   const [hoverFrame, setHoverFrame] = useState<string | null>(null);
   const [hoverSpread, setHoverSpread] = useState(false);
-  const band = g.foldBandMM / g.trimW;
-  const bx = (g.bleed ?? 0) / g.trimW;
-  const by = (g.bleed ?? 0) / g.trimH;
-  const sx = (g.safeZoneMM ?? 0) / g.trimW;
-  const sy = (g.safeZoneMM ?? 0) / g.trimH;
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [widthPx, setWidthPx] = useState(0);
+  const rawId = useId();
+  const filterPrefix = rawId.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+  const { adjustedFilters, filterIdByImageId } = useMemo(() => {
+    const map = new Map<string, string>();
+    const list: Array<{ filterId: string; tables: ReturnType<typeof buildSvgFilterTables> }> = [];
+    for (const f of spread.frames) {
+      if (!f.imageId || map.has(f.imageId)) continue;
+      const img = images[f.imageId];
+      if (!img || f.imageId === props.bypassAdjustImageId || img.id === props.bypassAdjustImageId) continue;
+      if (!hasPhotoAdjustments(img.adjustments)) continue;
+      const filterId = `${filterPrefix}-img-${list.length}`;
+      map.set(f.imageId, filterId);
+      list.push({ filterId, tables: buildSvgFilterTables(img.adjustments) });
+    }
+    return { adjustedFilters: list, filterIdByImageId: map };
+  }, [spread.frames, images, props.bypassAdjustImageId, filterPrefix]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const sync = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setWidthPx(w);
+    };
+    sync();
+    const ro = new ResizeObserver((entries) => {
+      const r = entries[0]?.contentRect;
+      if (r && r.width > 0) setWidthPx(r.width);
+      else sync();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const borderPx =
+    (props.frameBorderMM ?? 0) > 0 && widthPx > 0
+      ? Math.max(1, ((props.frameBorderMM ?? 0) / g.trimW) * widthPx)
+      : 0;
+
   return (
     <div
-      className={`relative select-none ${props.className ?? ''}`}
-      style={{ aspectRatio: `${g.trimW} / ${g.trimH}`, background: spread.background?.color ?? props.background ?? '#fff', ...props.style }}
+      ref={containerRef}
+      className={`relative select-none ring-1 ring-black/25 ${props.className ?? ''}`}
+      style={{
+        aspectRatio: `${g.trimW} / ${g.trimH}`,
+        background: spread.background?.color ?? props.background ?? '#fff',
+        ...props.style,
+      }}
       onClick={(e) => {
         if (!props.onBackgroundClick) return;
         const r = e.currentTarget.getBoundingClientRect();
@@ -198,9 +349,10 @@ function SpreadViewImpl(props: Props) {
       onDragOver={
         props.dropEnabled
           ? (e) => {
-              if (!hasImageDrag(e)) return;
+              const isFrame = hasFrameDrag(e);
+              if (!hasImageDrag(e) && !isFrame) return;
               e.preventDefault();
-              e.dataTransfer.dropEffect = 'copy';
+              e.dataTransfer.dropEffect = isFrame ? 'move' : 'copy';
               setHoverSpread(true);
             }
           : undefined
@@ -211,12 +363,36 @@ function SpreadViewImpl(props: Props) {
           ? (e) => {
               e.preventDefault();
               setHoverSpread(false);
+              const frameDrag = readDragFrame(e);
+              if (frameDrag) {
+                if (frameDrag.spreadId !== spread.id) {
+                  props.onCrossSpreadMove?.(frameDrag);
+                }
+                return;
+              }
               const ids = readDragIds(e);
               if (ids.length) props.onDropSpread?.(ids);
             }
           : undefined
       }
     >
+      {adjustedFilters.length > 0 ? (
+        <svg width="0" height="0" aria-hidden="true" className="pointer-events-none absolute">
+          <defs>
+            {adjustedFilters.map(({ filterId, tables }) => (
+              <filter key={filterId} id={filterId} colorInterpolationFilters="sRGB">
+                <feComponentTransfer>
+                  <feFuncR type="table" tableValues={tables.tableR} />
+                  <feFuncG type="table" tableValues={tables.tableG} />
+                  <feFuncB type="table" tableValues={tables.tableB} />
+                </feComponentTransfer>
+                <feColorMatrix type="saturate" values={String(tables.saturate)} />
+              </filter>
+            ))}
+          </defs>
+        </svg>
+      ) : null}
+
       {spread.frames.map((f) => (
         <FrameViewImpl
           key={f.id}
@@ -224,57 +400,26 @@ function SpreadViewImpl(props: Props) {
           g={g}
           img={f.imageId ? images[f.imageId] : undefined}
           level={level}
-          showFaces={!!overlays.faces}
+          borderPx={borderPx}
           selected={props.selectedFrameId === f.id}
           hover={hoverFrame === f.id}
+          filterId={f.imageId ? filterIdByImageId.get(f.imageId) : undefined}
           props={props}
           setHover={setHoverFrame}
         />
       ))}
 
-      {g.kind === 'cover' && g.frontX !== undefined ? (
-        <>
-          <div className="pointer-events-none absolute inset-y-0 bg-neutral-900/10" style={{ left: pct(g.foldX - band / 2), width: pct(band) }} />
-          <div className="pointer-events-none absolute inset-y-0 border-l border-dashed border-neutral-500/60" style={{ left: pct(g.frontX / g.trimW) }} />
-          <div
-            className="pointer-events-none absolute inset-y-0 border-l border-dashed border-neutral-500/60"
-            style={{ left: pct((g.trimW - g.frontX) / g.trimW) }}
-          />
-          <div
-            className="pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 -rotate-90 text-[9px] font-semibold tracking-[0.3em] text-neutral-500"
-            style={{ left: pct(g.foldX) }}
-          >
-            LOMBADA
-          </div>
-        </>
-      ) : null}
-
-      {overlays.fold && g.kind === 'spread' ? (
-        <>
-          <div className="pointer-events-none absolute inset-y-0 bg-neutral-500/25" style={{ left: pct(g.foldX - band / 2), width: pct(band) }} />
-          <div className="pointer-events-none absolute inset-y-0 w-px bg-neutral-800/60" style={{ left: pct(g.foldX) }} />
-        </>
-      ) : null}
-      {!overlays.fold && g.kind === 'spread' ? (
-        <div className="pointer-events-none absolute inset-y-0 w-px bg-neutral-400/40" style={{ left: pct(g.foldX) }} />
-      ) : null}
-
-      {overlays.safe && sx > 0 ? (
-        <div className="pointer-events-none absolute inset-0 overflow-hidden">
-          <div
-            className="absolute border border-dashed border-blue-500"
-            style={{ left: pct(sx), top: pct(sy), right: pct(sx), bottom: pct(sy), boxShadow: '0 0 0 9999px rgba(59,130,246,0.12)' }}
-          />
-        </div>
-      ) : null}
-
-      {overlays.bleed && bx > 0 ? (
-        <>
-          <div className="pointer-events-none absolute bg-red-500/25" style={{ left: pct(-bx), width: pct(1 + 2 * bx), top: pct(-by), height: pct(by) }} />
-          <div className="pointer-events-none absolute bg-red-500/25" style={{ left: pct(-bx), width: pct(1 + 2 * bx), top: '100%', height: pct(by) }} />
-          <div className="pointer-events-none absolute bg-red-500/25" style={{ left: pct(-bx), width: pct(bx), top: 0, height: '100%' }} />
-          <div className="pointer-events-none absolute bg-red-500/25" style={{ left: '100%', width: pct(bx), top: 0, height: '100%' }} />
-        </>
+      {/* Realistic lay-flat center fold crease */}
+      {showFold ? (
+        <div
+          className="pointer-events-none absolute inset-y-0 -translate-x-1/2"
+          style={{
+            left: pct(g.foldX),
+            width: '22px',
+            background:
+              'linear-gradient(to right, rgba(0,0,0,0) 0%, rgba(0,0,0,0.06) 28%, rgba(0,0,0,0.22) 48%, rgba(0,0,0,0.34) 50%, rgba(255,255,255,0.08) 52%, rgba(0,0,0,0.14) 58%, rgba(0,0,0,0.04) 76%, rgba(0,0,0,0) 100%)',
+          }}
+        />
       ) : null}
 
       {hoverSpread && !hoverFrame ? <div className="pointer-events-none absolute inset-0 ring-4 ring-inset ring-sky-400/80" /> : null}
