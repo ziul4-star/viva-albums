@@ -1,5 +1,5 @@
 export const APP_NAME = 'Viva Albums';
-export const APP_VERSION = '1.5.0';
+export const APP_VERSION = '1.6.0';
 export const GITHUB_REPO = 'ziul4-star/viva-albums';
 export const GITHUB_URL = 'https://github.com/ziul4-star/viva-albums';
 export const GITHUB_ISSUES_URL = `${GITHUB_URL}/issues`;

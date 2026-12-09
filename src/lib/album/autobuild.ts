@@ -1,11 +1,13 @@
 import type { ID, ImageAsset, Project, Spread } from './types';
 import { resolveKey } from './layout';
-import { applyCandidate, captureMs, chronoCompare, emptySpread, layoutParams, layoutWithKey, photosFor } from './ops';
+import { applyCandidate, captureMs, chronoCompare, emptySpread, layoutParams, layoutWithKey, nameCompare, photosFor } from './ops';
 
 export type AutoBuildMode = 'preset_default' | 'two_per_spread' | 'one_per_spread';
+export type AutoBuildSort = 'name' | 'date';
 
 export interface AutoBuildOptions {
   mode?: AutoBuildMode;
+  sortBy?: AutoBuildSort;
   onlyFavorites?: boolean;
   minRating?: number;
   imageIds?: ID[]; // optional explicit subset (e.g. a Bin)
@@ -89,7 +91,7 @@ export function autoBuild(project: Project, opts: AutoBuildOptions = {}): AutoBu
   if (opts.onlyFavorites) pool = pool.filter((a) => a.isFavorite || a.rating >= (opts.minRating ?? 1));
   else if ((opts.minRating ?? 0) > 0) pool = pool.filter((a) => a.rating >= (opts.minRating ?? 0));
 
-  pool.sort((a, b) => captureMs(a) - captureMs(b) || chronoCompare(a, b));
+  pool.sort(opts.sortBy === 'date' ? (a, b) => captureMs(a) - captureMs(b) || chronoCompare(a, b) : nameCompare);
   const poolSize = pool.length;
 
   if (poolSize === 0) {

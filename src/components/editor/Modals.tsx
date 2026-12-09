@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { SpreadView } from '@/components/SpreadView';
 import { useEd, useEditorStore } from '@/lib/album/store';
-import type { AutoBuildMode, AutoBuildResult } from '@/lib/album/autobuild';
+import type { AutoBuildMode, AutoBuildResult, AutoBuildSort } from '@/lib/album/autobuild';
 import { runAutoBuildAsync } from '@/lib/album/workerClient';
 import { exportSizes, geometryFor, totalPages } from '@/lib/album/geometry';
 import { blockingIssues, buildManifest, validateProject } from '@/lib/album/validate';
@@ -86,6 +86,7 @@ export function AutoBuildModal({ onClose }: { onClose: () => void }) {
   const spec = project.albumSpec;
 
   const [mode, setMode] = useState<AutoBuildMode>('preset_default');
+  const [sortBy, setSortBy] = useState<AutoBuildSort>('name');
   const [onlyFavs, setOnlyFavs] = useState(false);
   const [minRating, setMinRating] = useState(0);
   const [result, setResult] = useState<AutoBuildResult | null>(null);
@@ -108,7 +109,7 @@ export function AutoBuildModal({ onClose }: { onClose: () => void }) {
     setRunning(true);
     const t0 = performance.now();
     try {
-      const r = await runAutoBuildAsync(project, { mode, onlyFavorites: onlyFavs, minRating });
+      const r = await runAutoBuildAsync(project, { mode, onlyFavorites: onlyFavs, minRating, sortBy });
       setMs(Math.round(performance.now() - t0));
       setResult(r);
     } finally {
@@ -136,7 +137,7 @@ export function AutoBuildModal({ onClose }: { onClose: () => void }) {
   return (
     <Modal
       title={`Montar Álbum Automaticamente — Tamanho ${spec.name}`}
-      subtitle="Distribui as fotografias em sequência cronológica com enquadramento inteligente"
+      subtitle="Distribui as fotografias em sequência por nome do arquivo com enquadramento inteligente"
       icon={<Wand2 className="h-4 w-4" />}
       onClose={onClose}
       footer={
@@ -200,6 +201,17 @@ export function AutoBuildModal({ onClose }: { onClose: () => void }) {
               onChange={(e) => setOnlyFavs(e.target.checked)}
             />
             <span>Usar somente fotos favoritas (♥)</span>
+          </label>
+          <label className="flex items-center justify-between gap-3">
+            <span className="text-neutral-300">Ordem das fotos:</span>
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as AutoBuildSort)}
+              className="rounded-lg border border-white/10 bg-[#1e2129] px-2.5 py-1.5 text-xs text-white outline-none focus:border-amber-500"
+            >
+              <option value="name">Nome do arquivo (A–Z)</option>
+              <option value="date">Data da captura</option>
+            </select>
           </label>
           <label className="flex items-center justify-between gap-3">
             <span className="text-neutral-300">Classificação mínima:</span>

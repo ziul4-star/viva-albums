@@ -23,6 +23,7 @@ export async function collectImageFilesFromPaths(inputPaths: string[]): Promise<
       const stat = await fs.stat(target);
       if (stat.isDirectory()) {
         const entries = await fs.readdir(target, { withFileTypes: true });
+        entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
         for (const entry of entries) {
           await walk(path.join(target, entry.name));
         }
@@ -231,6 +232,7 @@ export async function exportSpreadMaximumQuality(
   outDir: string,
   format: ExportFormat,
   jpegQuality = 92,
+  metaCache?: Map<string, Promise<{ origW: number; origH: number }>>,
 ): Promise<{ fileName: string; outPath: string; width: number; height: number }> {
   const spec = project.albumSpec;
   const g = geometryFor(project);
@@ -241,12 +243,63 @@ export async function exportSpreadMaximumQuality(
   const borderPx = borderMM > 0 ? Math.max(1, px(borderMM, spec.dpi)) : 0;
   const borderColor = hexToRgb(project.settings.frameBorderColor || '#ffffff');
 
-  const composites: sharp.OverlayOptions[] = [];
+  const ext = format === 'tiff' ? 'tif' : 'jpg';
+  const fileName = formatFileName(spec.export.fileNameTemplate, {
+    album: slugAlbum(project.name),
+    index: spreadIndex + 1,
+    ext,
+  });
+  const outPath = path.join(outDir, fileName);
 
-  for (const frame of spread.frames) {
-    if (!frame.imageId) continue;
+  const validFrames = spread.frames.filter((frame): frame is typeof frame & { imageId: string } =>
+    Boolean(frame.imageId && project.images[frame.imageId]),
+  );
+
+  const getOriginalDimensions = (
+    filePath: string,
+    fallbackW: number,
+    fallbackH: number,
+  ): Promise<{ origW: number; origH: number }> => {
+    if (metaCache) {
+      const cached = metaCache.get(filePath);
+      if (cached) return cached;
+    }
+    const promise = sharp(filePath, { failOn: 'none', limitInputPixels: false })
+      .metadata()
+      .then((srcMeta) => {
+        const needsSwap = (srcMeta.orientation ?? 1) >= 5;
+        return {
+          origW: (needsSwap ? srcMeta.height : srcMeta.width) ?? fallbackW,
+          origH: (needsSwap ? srcMeta.width : srcMeta.height) ?? fallbackH,
+        };
+      })
+      .catch((err) => {
+        metaCache?.delete(filePath);
+        throw err;
+      });
+    metaCache?.set(filePath, promise);
+    return promise;
+  };
+
+  const finalizeAndWrite = async (pipeline: sharp.Sharp) => {
+    let out = pipeline.toColorspace('srgb').withMetadata({ density: spec.dpi, icc: 'srgb' });
+    if (format === 'tiff') {
+      out = out.tiff({ compression: 'lzw', predictor: 'horizontal' });
+    } else {
+      const q = Math.max(60, Math.min(100, Math.round(jpegQuality ?? project.albumSpec.export.jpegQuality ?? 92)));
+      out = out.jpeg({
+        quality: q,
+        chromaSubsampling: q >= 96 ? '4:4:4' : '4:2:0',
+        mozjpeg: false,
+        progressive: false,
+        optimizeCoding: true,
+      });
+    }
+    await out.toFile(outPath);
+  };
+
+  const prepareFrame = async (frame: (typeof validFrames)[number]) => {
     const asset = project.images[frame.imageId];
-    if (!asset) continue;
 
     await fs.access(asset.filePath).catch(() => {
       throw new Error(`Arquivo original não encontrado para "${asset.fileName}" (${asset.filePath}).`);
@@ -264,11 +317,7 @@ export async function exportSpreadMaximumQuality(
     const win = cropWindow(frame.crop, asset.aspect, aF);
 
     // Load original file rotated by EXIF, convert to sRGB, extract exact crop region, resize with lanczos3
-    const srcMeta = await sharp(asset.filePath, { failOn: 'none', limitInputPixels: false }).metadata();
-    const needsSwap = (srcMeta.orientation ?? 1) >= 5;
-    const origW = (needsSwap ? srcMeta.height : srcMeta.width) ?? asset.widthPx;
-    const origH = (needsSwap ? srcMeta.width : srcMeta.height) ?? asset.heightPx;
-
+    const { origW, origH } = await getOriginalDimensions(asset.filePath, asset.widthPx, asset.heightPx);
     const cropLeft = Math.max(0, Math.min(origW - 1, Math.round(win.x * origW)));
     const cropTop = Math.max(0, Math.min(origH - 1, Math.round(win.y * origH)));
     const cropW = Math.max(1, Math.min(origW - cropLeft, Math.round(win.w * origW)));
@@ -285,48 +334,80 @@ export async function exportSpreadMaximumQuality(
     const targetW = applyBorder ? fw - 2 * borderPx : fw;
     const targetH = applyBorder ? fh - 2 * borderPx : fh;
 
-    let framePipeline = sharp(asset.filePath, { failOn: 'none', limitInputPixels: false })
+    const framePipeline = sharp(asset.filePath, { failOn: 'none', limitInputPixels: false })
       .rotate()
       .toColorspace('srgb')
       .extract({ left: cropLeft, top: cropTop, width: cropW, height: cropH })
       .resize(targetW, targetH, { fit: 'fill', kernel: sharp.kernel.lanczos3 });
 
-    if (hasPhotoAdjustments(asset.adjustments)) {
-      const { data, info } = await framePipeline.removeAlpha().raw().toBuffer({ resolveWithObject: true });
-      applyPhotoAdjustmentsToRgbBuffer(data, 3, asset.adjustments);
-      framePipeline = sharp(data, {
-        raw: { width: info.width, height: info.height, channels: 3 },
-      });
+    return { asset, leftPx, topPx, fw, fh, applyBorder, framePipeline };
+  };
+
+  const renderRawComposite = async (
+    prepared: Awaited<ReturnType<typeof prepareFrame>>,
+  ): Promise<sharp.OverlayOptions> => {
+    let { data, info } = await prepared.framePipeline.removeAlpha().raw().toBuffer({ resolveWithObject: true });
+
+    if (hasPhotoAdjustments(prepared.asset.adjustments)) {
+      applyPhotoAdjustmentsToRgbBuffer(data, 3, prepared.asset.adjustments);
     }
 
-    if (applyBorder) {
-      framePipeline = framePipeline.extend({
-        top: borderPx,
-        bottom: borderPx,
-        left: borderPx,
-        right: borderPx,
-        background: borderColor,
-      });
+    if (prepared.applyBorder) {
+      const extended = await sharp(data, {
+        raw: { width: info.width, height: info.height, channels: info.channels },
+      })
+        .extend({
+          top: borderPx,
+          bottom: borderPx,
+          left: borderPx,
+          right: borderPx,
+          background: borderColor,
+        })
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      data = extended.data;
+      info = extended.info;
     }
 
-    const frameBuffer = await framePipeline
-      .png({ compressionLevel: 0 }) // lossless intermediate buffer for exact compositing
-      .toBuffer();
+    return {
+      input: data,
+      raw: { width: info.width, height: info.height, channels: info.channels },
+      left: prepared.leftPx,
+      top: prepared.topPx,
+    };
+  };
 
-    composites.push({
-      input: frameBuffer,
-      left: leftPx,
-      top: topPx,
-    });
+  let composites: sharp.OverlayOptions[] = [];
+
+  if (spread.frames.length === 1 && validFrames.length === 1) {
+    const prepared = await prepareFrame(validFrames[0]);
+    if (
+      prepared.leftPx === 0 &&
+      prepared.topPx === 0 &&
+      prepared.fw === canvasW &&
+      prepared.fh === canvasH &&
+      !prepared.applyBorder
+    ) {
+      let directPipeline = prepared.framePipeline;
+      if (hasPhotoAdjustments(prepared.asset.adjustments)) {
+        const { data, info } = await directPipeline.removeAlpha().raw().toBuffer({ resolveWithObject: true });
+        applyPhotoAdjustmentsToRgbBuffer(data, 3, prepared.asset.adjustments);
+        directPipeline = sharp(data, {
+          raw: { width: info.width, height: info.height, channels: 3 },
+        });
+      }
+      await finalizeAndWrite(directPipeline);
+      return { fileName, outPath, width: canvasW, height: canvasH };
+    }
+    composites = [await renderRawComposite(prepared)];
+  } else if (validFrames.length > 0) {
+    composites = await Promise.all(
+      validFrames.map(async (frame) => {
+        const prepared = await prepareFrame(frame);
+        return renderRawComposite(prepared);
+      }),
+    );
   }
-
-  const ext = format === 'tiff' ? 'tif' : 'jpg';
-  const fileName = formatFileName(spec.export.fileNameTemplate, {
-    album: slugAlbum(project.name),
-    index: spreadIndex + 1,
-    ext,
-  });
-  const outPath = path.join(outDir, fileName);
 
   let composer = sharp({
     create: {
@@ -335,24 +416,12 @@ export async function exportSpreadMaximumQuality(
       channels: 3,
       background: bg,
     },
-  })
-    .composite(composites)
-    .toColorspace('srgb')
-    .withMetadata({ density: spec.dpi, icc: 'srgb' });
-
-  if (format === 'tiff') {
-    composer = composer.tiff({ compression: 'lzw', predictor: 'horizontal' });
-  } else {
-    const q = Math.max(60, Math.min(100, Math.round(jpegQuality ?? project.albumSpec.export.jpegQuality ?? 92)));
-    composer = composer.jpeg({
-      quality: q,
-      chromaSubsampling: q >= 96 ? '4:4:4' : '4:2:0',
-      mozjpeg: q < 96,
-      optimizeCoding: true,
-    });
+  });
+  if (composites.length > 0) {
+    composer = composer.composite(composites);
   }
 
-  await composer.toFile(outPath);
+  await finalizeAndWrite(composer);
   return { fileName, outPath, width: canvasW, height: canvasH };
 }
 

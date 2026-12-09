@@ -131,6 +131,14 @@ export function chronoCompare(a: ImageAsset, b: ImageAsset): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
+export function nameCompare(a: ImageAsset, b: ImageAsset): number {
+  const c = a.fileName.localeCompare(b.fileName, undefined, { numeric: true, sensitivity: 'base' });
+  if (c !== 0) return c;
+  const p = a.filePath.localeCompare(b.filePath, undefined, { numeric: true, sensitivity: 'base' });
+  if (p !== 0) return p;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
 export function spreadImageIds(spread: Spread): ID[] {
   return spread.frames.map((f) => f.imageId).filter((x): x is ID => !!x);
 }
@@ -151,7 +159,7 @@ export function relayoutAll(project: Project): void {
 
 export function photosFor(project: Project, imageIds: ID[]): LayoutPhoto[] {
   const assets = imageIds.map((id) => project.images[id]);
-  const ranked = assets.map((a, k) => ({ a, k })).sort((x, y) => (x.a && y.a ? chronoCompare(x.a, y.a) : x.k - y.k));
+  const ranked = assets.map((a, k) => ({ a, k })).sort((x, y) => (x.a && y.a ? nameCompare(x.a, y.a) : x.k - y.k));
   const seq: number[] = new Array(assets.length).fill(0);
   ranked.forEach((r, rank) => (seq[r.k] = rank));
   return assets.map((a, k) => ({
@@ -205,9 +213,9 @@ export function candidatesFor(project: Project, spread: Spread, limit = 16): Gen
   return { ...generateCandidates(photosFor(project, ids), layoutParams(project), limit), imageIds: ids };
 }
 
-export function layoutFresh(project: Project, spread: Spread, imageIds: ID[], sortChrono = true): void {
+export function layoutFresh(project: Project, spread: Spread, imageIds: ID[], sortByName = true): void {
   const ids = imageIds.filter((id) => !!project.images[id]);
-  if (sortChrono) ids.sort((a, b) => chronoCompare(project.images[a], project.images[b]));
+  if (sortByName) ids.sort((a, b) => nameCompare(project.images[a], project.images[b]));
   if (ids.length === 0) {
     spread.frames = [];
     spread.layout = { candidateIndex: 0, locked: spread.layout.locked };
@@ -547,7 +555,7 @@ export function addImages(project: Project, assets: ImageAsset[]): { added: numb
   const known = new Set(Object.values(project.images).map((a) => a.fingerprint));
   let added = 0;
   let skipped = 0;
-  for (const a of assets) {
+  for (const a of [...assets].sort(nameCompare)) {
     if (known.has(a.fingerprint)) {
       skipped++;
       continue;

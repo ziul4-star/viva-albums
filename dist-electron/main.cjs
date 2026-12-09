@@ -1510,6 +1510,7 @@ this.ifd0Offset: ${this.ifd0Offset}, file.byteLength: ${e2.byteLength}`), e2.tif
 // electron/main.ts
 var import_electron = require("electron");
 var import_promises6 = __toESM(require("node:fs/promises"));
+var import_node_os = __toESM(require("node:os"));
 var import_node_path4 = __toESM(require("node:path"));
 var import_node_url = require("node:url");
 
@@ -1810,6 +1811,7 @@ async function collectImageFilesFromPaths(inputPaths) {
       const stat4 = await import_promises.default.stat(target);
       if (stat4.isDirectory()) {
         const entries = await import_promises.default.readdir(target, { withFileTypes: true });
+        entries.sort((a, b) => a.name.localeCompare(b.name, void 0, { numeric: true, sensitivity: "base" }));
         for (const entry of entries) {
           await walk(import_node_path.default.join(target, entry.name));
         }
@@ -1960,7 +1962,7 @@ function hexToRgb(hex) {
   }
   return { r: 255, g: 255, b: 255 };
 }
-async function exportSpreadMaximumQuality(project, spread, spreadIndex, outDir, format, jpegQuality = 92) {
+async function exportSpreadMaximumQuality(project, spread, spreadIndex, outDir, format, jpegQuality = 92, metaCache) {
   const spec = project.albumSpec;
   const g = geometryFor(project);
   const canvasW = px(2 * spec.page.widthMM, spec.dpi);
@@ -1969,11 +1971,52 @@ async function exportSpreadMaximumQuality(project, spread, spreadIndex, outDir, 
   const borderMM = project.settings.frameBorderMM ?? 0;
   const borderPx = borderMM > 0 ? Math.max(1, px(borderMM, spec.dpi)) : 0;
   const borderColor = hexToRgb(project.settings.frameBorderColor || "#ffffff");
-  const composites = [];
-  for (const frame of spread.frames) {
-    if (!frame.imageId) continue;
+  const ext = format === "tiff" ? "tif" : "jpg";
+  const fileName = formatFileName(spec.export.fileNameTemplate, {
+    album: slugAlbum(project.name),
+    index: spreadIndex + 1,
+    ext
+  });
+  const outPath = import_node_path.default.join(outDir, fileName);
+  const validFrames = spread.frames.filter(
+    (frame) => Boolean(frame.imageId && project.images[frame.imageId])
+  );
+  const getOriginalDimensions = (filePath, fallbackW, fallbackH) => {
+    if (metaCache) {
+      const cached = metaCache.get(filePath);
+      if (cached) return cached;
+    }
+    const promise = (0, import_sharp.default)(filePath, { failOn: "none", limitInputPixels: false }).metadata().then((srcMeta) => {
+      const needsSwap = (srcMeta.orientation ?? 1) >= 5;
+      return {
+        origW: (needsSwap ? srcMeta.height : srcMeta.width) ?? fallbackW,
+        origH: (needsSwap ? srcMeta.width : srcMeta.height) ?? fallbackH
+      };
+    }).catch((err) => {
+      metaCache?.delete(filePath);
+      throw err;
+    });
+    metaCache?.set(filePath, promise);
+    return promise;
+  };
+  const finalizeAndWrite = async (pipeline) => {
+    let out = pipeline.toColorspace("srgb").withMetadata({ density: spec.dpi, icc: "srgb" });
+    if (format === "tiff") {
+      out = out.tiff({ compression: "lzw", predictor: "horizontal" });
+    } else {
+      const q = Math.max(60, Math.min(100, Math.round(jpegQuality ?? project.albumSpec.export.jpegQuality ?? 92)));
+      out = out.jpeg({
+        quality: q,
+        chromaSubsampling: q >= 96 ? "4:4:4" : "4:2:0",
+        mozjpeg: false,
+        progressive: false,
+        optimizeCoding: true
+      });
+    }
+    await out.toFile(outPath);
+  };
+  const prepareFrame = async (frame) => {
     const asset = project.images[frame.imageId];
-    if (!asset) continue;
     await import_promises.default.access(asset.filePath).catch(() => {
       throw new Error(`Arquivo original n\xE3o encontrado para "${asset.fileName}" (${asset.filePath}).`);
     });
@@ -1985,10 +2028,7 @@ async function exportSpreadMaximumQuality(project, spread, spreadIndex, outDir, 
     const fh = Math.max(1, bottomPx - topPx);
     const aF = frameAspect(frame.rect, g);
     const win = cropWindow(frame.crop, asset.aspect, aF);
-    const srcMeta = await (0, import_sharp.default)(asset.filePath, { failOn: "none", limitInputPixels: false }).metadata();
-    const needsSwap = (srcMeta.orientation ?? 1) >= 5;
-    const origW = (needsSwap ? srcMeta.height : srcMeta.width) ?? asset.widthPx;
-    const origH = (needsSwap ? srcMeta.width : srcMeta.height) ?? asset.heightPx;
+    const { origW, origH } = await getOriginalDimensions(asset.filePath, asset.widthPx, asset.heightPx);
     const cropLeft = Math.max(0, Math.min(origW - 1, Math.round(win.x * origW)));
     const cropTop = Math.max(0, Math.min(origH - 1, Math.round(win.y * origH)));
     const cropW = Math.max(1, Math.min(origW - cropLeft, Math.round(win.w * origW)));
@@ -1997,37 +2037,58 @@ async function exportSpreadMaximumQuality(project, spread, spreadIndex, outDir, 
     const applyBorder = borderPx > 0 && !isFullBleedPanoramic && fw > 2 * borderPx + 4 && fh > 2 * borderPx + 4;
     const targetW = applyBorder ? fw - 2 * borderPx : fw;
     const targetH = applyBorder ? fh - 2 * borderPx : fh;
-    let framePipeline = (0, import_sharp.default)(asset.filePath, { failOn: "none", limitInputPixels: false }).rotate().toColorspace("srgb").extract({ left: cropLeft, top: cropTop, width: cropW, height: cropH }).resize(targetW, targetH, { fit: "fill", kernel: import_sharp.default.kernel.lanczos3 });
-    if (hasPhotoAdjustments(asset.adjustments)) {
-      const { data, info } = await framePipeline.removeAlpha().raw().toBuffer({ resolveWithObject: true });
-      applyPhotoAdjustmentsToRgbBuffer(data, 3, asset.adjustments);
-      framePipeline = (0, import_sharp.default)(data, {
-        raw: { width: info.width, height: info.height, channels: 3 }
-      });
+    const framePipeline = (0, import_sharp.default)(asset.filePath, { failOn: "none", limitInputPixels: false }).rotate().toColorspace("srgb").extract({ left: cropLeft, top: cropTop, width: cropW, height: cropH }).resize(targetW, targetH, { fit: "fill", kernel: import_sharp.default.kernel.lanczos3 });
+    return { asset, leftPx, topPx, fw, fh, applyBorder, framePipeline };
+  };
+  const renderRawComposite = async (prepared) => {
+    let { data, info } = await prepared.framePipeline.removeAlpha().raw().toBuffer({ resolveWithObject: true });
+    if (hasPhotoAdjustments(prepared.asset.adjustments)) {
+      applyPhotoAdjustmentsToRgbBuffer(data, 3, prepared.asset.adjustments);
     }
-    if (applyBorder) {
-      framePipeline = framePipeline.extend({
+    if (prepared.applyBorder) {
+      const extended = await (0, import_sharp.default)(data, {
+        raw: { width: info.width, height: info.height, channels: info.channels }
+      }).extend({
         top: borderPx,
         bottom: borderPx,
         left: borderPx,
         right: borderPx,
         background: borderColor
-      });
+      }).raw().toBuffer({ resolveWithObject: true });
+      data = extended.data;
+      info = extended.info;
     }
-    const frameBuffer = await framePipeline.png({ compressionLevel: 0 }).toBuffer();
-    composites.push({
-      input: frameBuffer,
-      left: leftPx,
-      top: topPx
-    });
+    return {
+      input: data,
+      raw: { width: info.width, height: info.height, channels: info.channels },
+      left: prepared.leftPx,
+      top: prepared.topPx
+    };
+  };
+  let composites = [];
+  if (spread.frames.length === 1 && validFrames.length === 1) {
+    const prepared = await prepareFrame(validFrames[0]);
+    if (prepared.leftPx === 0 && prepared.topPx === 0 && prepared.fw === canvasW && prepared.fh === canvasH && !prepared.applyBorder) {
+      let directPipeline = prepared.framePipeline;
+      if (hasPhotoAdjustments(prepared.asset.adjustments)) {
+        const { data, info } = await directPipeline.removeAlpha().raw().toBuffer({ resolveWithObject: true });
+        applyPhotoAdjustmentsToRgbBuffer(data, 3, prepared.asset.adjustments);
+        directPipeline = (0, import_sharp.default)(data, {
+          raw: { width: info.width, height: info.height, channels: 3 }
+        });
+      }
+      await finalizeAndWrite(directPipeline);
+      return { fileName, outPath, width: canvasW, height: canvasH };
+    }
+    composites = [await renderRawComposite(prepared)];
+  } else if (validFrames.length > 0) {
+    composites = await Promise.all(
+      validFrames.map(async (frame) => {
+        const prepared = await prepareFrame(frame);
+        return renderRawComposite(prepared);
+      })
+    );
   }
-  const ext = format === "tiff" ? "tif" : "jpg";
-  const fileName = formatFileName(spec.export.fileNameTemplate, {
-    album: slugAlbum(project.name),
-    index: spreadIndex + 1,
-    ext
-  });
-  const outPath = import_node_path.default.join(outDir, fileName);
   let composer = (0, import_sharp.default)({
     create: {
       width: canvasW,
@@ -2035,19 +2096,11 @@ async function exportSpreadMaximumQuality(project, spread, spreadIndex, outDir, 
       channels: 3,
       background: bg
     }
-  }).composite(composites).toColorspace("srgb").withMetadata({ density: spec.dpi, icc: "srgb" });
-  if (format === "tiff") {
-    composer = composer.tiff({ compression: "lzw", predictor: "horizontal" });
-  } else {
-    const q = Math.max(60, Math.min(100, Math.round(jpegQuality ?? project.albumSpec.export.jpegQuality ?? 92)));
-    composer = composer.jpeg({
-      quality: q,
-      chromaSubsampling: q >= 96 ? "4:4:4" : "4:2:0",
-      mozjpeg: q < 96,
-      optimizeCoding: true
-    });
+  });
+  if (composites.length > 0) {
+    composer = composer.composite(composites);
   }
-  await composer.toFile(outPath);
+  await finalizeAndWrite(composer);
   return { fileName, outPath, width: canvasW, height: canvasH };
 }
 async function writeExportManifestAndReadme(project, manifest, outDir) {
@@ -4269,22 +4322,26 @@ import_electron.app.whenReady().then(() => {
   });
   import_electron.ipcMain.handle("images:scan-paths", (_e, paths) => collectImageFilesFromPaths(paths));
   import_electron.ipcMain.handle("images:import", async (_e, filePaths) => {
-    const results = [];
-    const total = filePaths.length;
+    const sortedPaths = [...filePaths].sort(
+      (a, b) => import_node_path4.default.basename(a).localeCompare(import_node_path4.default.basename(b), void 0, { numeric: true, sensitivity: "base" })
+    );
+    const results = new Array(sortedPaths.length);
+    const total = sortedPaths.length;
+    let nextIndex = 0;
     let done = 0;
-    const queue = [...filePaths];
     const worker = async () => {
-      while (queue.length > 0) {
-        const filePath = queue.shift();
-        if (!filePath) break;
+      while (true) {
+        const idx = nextIndex++;
+        if (idx >= total) break;
+        const filePath = sortedPaths[idx];
         try {
           const asset = await importImageFile(filePath, previewsDir);
           currentProjectAssetsByPath.set(import_node_path4.default.resolve(asset.filePath).toLowerCase(), asset);
-          results.push({ filePath, asset });
+          results[idx] = { filePath, asset };
           done++;
           mainWindow?.webContents.send("import:progress", { done, total, asset });
         } catch (err) {
-          results.push({ filePath, error: err instanceof Error ? err.message : "Erro ao ler imagem" });
+          results[idx] = { filePath, error: err instanceof Error ? err.message : "Erro ao ler imagem" };
           done++;
           mainWindow?.webContents.send("import:progress", { done, total });
         }
@@ -4404,17 +4461,37 @@ import_electron.app.whenReady().then(() => {
       try {
         await import_promises6.default.mkdir(outDir, { recursive: true });
         const total = project.spreads.length;
-        for (let i = 0; i < total; i++) {
-          if (exportCancelled) {
-            return { ok: false, canceled: true, error: "Exporta\xE7\xE3o cancelada pelo usu\xE1rio." };
+        const metaCache = /* @__PURE__ */ new Map();
+        const concurrency = Math.min(3, Math.max(2, Math.floor(import_node_os.default.cpus().length / 2)));
+        let nextIndex = 0;
+        let completed = 0;
+        const worker = async () => {
+          while (true) {
+            if (exportCancelled) return;
+            const idx = nextIndex++;
+            if (idx >= total) return;
+            const spread = project.spreads[idx];
+            const res = await exportSpreadMaximumQuality(
+              project,
+              spread,
+              idx,
+              outDir,
+              format,
+              jpegQuality,
+              metaCache
+            );
+            completed++;
+            mainWindow?.webContents.send("export:progress", {
+              current: completed,
+              total,
+              fileName: res.fileName
+            });
           }
-          const spread = project.spreads[i];
-          const res = await exportSpreadMaximumQuality(project, spread, i, outDir, format, jpegQuality);
-          mainWindow?.webContents.send("export:progress", {
-            current: i + 1,
-            total,
-            fileName: res.fileName
-          });
+        };
+        const workerCount = Math.min(concurrency, Math.max(1, total));
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+        if (exportCancelled) {
+          return { ok: false, canceled: true, error: "Exporta\xE7\xE3o cancelada pelo usu\xE1rio." };
         }
         await writeExportManifestAndReadme(project, manifest, outDir);
         return { ok: true, outDir, count: total };

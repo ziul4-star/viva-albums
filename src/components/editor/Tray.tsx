@@ -6,13 +6,13 @@ import { hasPhotoAdjustments } from '@/lib/album/colorAdjust';
 import { DND_IMAGES, hasImageDrag, readDragIds } from '@/components/SpreadView';
 import { currentSpread, findSpread, useEd, useEditorStore } from '@/lib/album/store';
 import { imageSrc } from '@/lib/album/geometry';
-import { addImages, addImagesToSpread, canvasLabel, chronoCompare, computeUsage, insertSpread, uid } from '@/lib/album/ops';
+import { addImages, addImagesToSpread, canvasLabel, chronoCompare, computeUsage, insertSpread, nameCompare, uid } from '@/lib/album/ops';
 import { getDesktop } from '@/lib/electronApi';
 import type { ContextMenuState } from './ContextMenu';
 
 type Filter = 'all' | 'unused' | 'used';
 type Orientation = 'all' | 'landscape' | 'portrait' | 'square';
-type Sort = 'date' | 'name' | 'rating';
+type Sort = 'name' | 'date' | 'rating';
 
 interface TrayProps {
   heightPx: number;
@@ -28,7 +28,7 @@ export function Tray({ heightPx, onAutoBuild, onOpenContextMenu, onOpenLightbox 
   const [bin, setBin] = useState<string>('all');
   const [filter, setFilter] = useState<Filter>('all');
   const [orientation, setOrientation] = useState<Orientation>('all');
-  const [sort, setSort] = useState<Sort>('date');
+  const [sort, setSort] = useState<Sort>('name');
   const [minRating, setMinRating] = useState(0);
   const [search, setSearch] = useState('');
   const [zoom, setZoom] = useState(112);
@@ -60,8 +60,7 @@ export function Tray({ heightPx, onAutoBuild, onOpenContextMenu, onOpenLightbox 
       const q = search.trim().toLowerCase();
       arr = arr.filter((a) => a.fileName.toLowerCase().includes(q));
     }
-    const byName = (a: ImageAsset, b: ImageAsset) => a.fileName.localeCompare(b.fileName, undefined, { numeric: true });
-    arr.sort(sort === 'name' ? byName : sort === 'rating' ? (a, b) => b.rating - a.rating || chronoCompare(a, b) : chronoCompare);
+    arr.sort(sort === 'name' ? nameCompare : sort === 'rating' ? (a, b) => b.rating - a.rating || nameCompare(a, b) : chronoCompare);
     return arr;
   }, [images, bins, bin, filter, orientation, sort, minRating, search, usage]);
 
@@ -313,8 +312,8 @@ export function Tray({ heightPx, onAutoBuild, onOpenContextMenu, onOpenLightbox 
           </select>
 
           <select value={sort} onChange={(e) => setSort(e.target.value as Sort)} className="rounded-lg border border-white/10 bg-[#1c1f27] px-2 py-1 text-neutral-200 outline-none">
-            <option value="date">Data</option>
             <option value="name">Nome</option>
+            <option value="date">Data</option>
             <option value="rating">Estrelas</option>
           </select>
 

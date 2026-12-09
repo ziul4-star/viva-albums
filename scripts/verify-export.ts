@@ -3,10 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
 import { ALBUM_PRESETS, getPresetById } from '../src/lib/album/labs';
-import { addImages, createProject, updateSettings } from '../src/lib/album/ops';
+import { addImages, createProject, emptySpread, layoutWithKey, updateSettings } from '../src/lib/album/ops';
 import { autoBuild } from '../src/lib/album/autobuild';
 import { buildManifest } from '../src/lib/album/validate';
 import {
+  collectImageFilesFromPaths,
   exportSpreadMaximumQuality,
   importImageFile,
   writeExportManifestAndReadme,
@@ -277,6 +278,64 @@ async function main() {
     record(
       pureGray && visiblyDarker && whiteBorderOk && diskIntact,
       `ColorAdjust export: photo2 gray=${pureGray} (${adjCenter[0]},${adjCenter[1]},${adjCenter[2]}), darker=${visiblyDarker} (luma ${lumaAdj.toFixed(1)} < ${lumaUnadj.toFixed(1)}), whiteBorder=${whiteBorderOk}, diskIntact=${diskIntact}`,
+    );
+  }
+
+  // 9. Natural filename ordering in collectImageFilesFromPaths + fast 20x30 (2 photos) & 30x30 (3 photos) export timings
+  {
+    const naturalDir = path.join(tmpBase, 'natural_order');
+    await fs.mkdir(naturalDir, { recursive: true });
+    // Create out of order: foto_10, foto_2, foto_1
+    await Promise.all([
+      fs.writeFile(path.join(naturalDir, 'foto_10.jpg'), 'stub'),
+      fs.writeFile(path.join(naturalDir, 'foto_2.jpg'), 'stub'),
+      fs.writeFile(path.join(naturalDir, 'foto_1.jpg'), 'stub'),
+    ]);
+    const scanned = await collectImageFilesFromPaths([naturalDir]);
+    const scannedNames = scanned.map((p) => path.basename(p));
+    const naturalOrderOk =
+      scannedNames.length === 3 &&
+      scannedNames[0] === 'foto_1.jpg' &&
+      scannedNames[1] === 'foto_2.jpg' &&
+      scannedNames[2] === 'foto_10.jpg';
+
+    const perfOutDir = path.join(tmpBase, 'out_perf');
+    await fs.mkdir(perfOutDir, { recursive: true });
+    const metaCache = new Map<string, Promise<{ origW: number; origH: number }>>();
+
+    const p20 = getPresetById('preset_20x30');
+    const proj20 = createProject('Teste_Perf_20x30', p20);
+    addImages(proj20, [assets[0], assets[1]]);
+    const spread20 = emptySpread();
+    layoutWithKey(proj20, spread20, [assets[0].id, assets[1].id], 'P[0|1]~F');
+    proj20.spreads = [spread20];
+
+    const t0_20 = performance.now();
+    const res20 = await exportSpreadMaximumQuality(proj20, spread20, 0, perfOutDir, 'jpeg', 92, metaCache);
+    const ms20 = performance.now() - t0_20;
+
+    const p30 = getPresetById('preset_30x30');
+    const proj30 = createProject('Teste_Perf_30x30', p30);
+    addImages(proj30, assets);
+    const spread30 = emptySpread();
+    layoutWithKey(proj30, spread30, [assets[0].id, assets[1].id, assets[2].id], 'P[H(0,1)|2]~F');
+    proj30.spreads = [spread30];
+
+    const t0_30 = performance.now();
+    const res30 = await exportSpreadMaximumQuality(proj30, spread30, 0, perfOutDir, 'jpeg', 92, metaCache);
+    const ms30 = performance.now() - t0_30;
+
+    const perfOk =
+      res20.width === 7087 &&
+      res20.height === 2362 &&
+      res30.width === 7087 &&
+      res30.height === 3307 &&
+      ms20 < 4000 &&
+      ms30 < 4000;
+
+    record(
+      naturalOrderOk && perfOk,
+      `Natural order [${scannedNames.join(', ')}] & fast export: 20x30 (2 fotos)=${ms20.toFixed(1)} ms, 30x30 (3 fotos)=${ms30.toFixed(1)} ms`,
     );
   }
 

@@ -1,5 +1,6 @@
 import { app, BrowserWindow, Menu, dialog, ipcMain, net, protocol, shell } from 'electron';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { AppPreferences, ExportFormat, ImageAsset, ImportFileResult, Project, RecentProjectEntry } from '../src/lib/album/types';
@@ -414,24 +415,28 @@ app.whenReady().then(() => {
   ipcMain.handle('images:scan-paths', (_e, paths: string[]) => collectImageFilesFromPaths(paths));
 
   ipcMain.handle('images:import', async (_e, filePaths: string[]) => {
-    const results: ImportFileResult[] = [];
-    const total = filePaths.length;
+    const sortedPaths = [...filePaths].sort((a, b) =>
+      path.basename(a).localeCompare(path.basename(b), undefined, { numeric: true, sensitivity: 'base' }),
+    );
+    const results = new Array<ImportFileResult>(sortedPaths.length);
+    const total = sortedPaths.length;
+    let nextIndex = 0;
     let done = 0;
 
-    // Process 4 images concurrently using sharp
-    const queue = [...filePaths];
+    // Process 4 images concurrently using sharp while preserving natural filename order
     const worker = async () => {
-      while (queue.length > 0) {
-        const filePath = queue.shift();
-        if (!filePath) break;
+      while (true) {
+        const idx = nextIndex++;
+        if (idx >= total) break;
+        const filePath = sortedPaths[idx];
         try {
           const asset = await importImageFile(filePath, previewsDir);
           currentProjectAssetsByPath.set(path.resolve(asset.filePath).toLowerCase(), asset);
-          results.push({ filePath, asset });
+          results[idx] = { filePath, asset };
           done++;
           mainWindow?.webContents.send('import:progress', { done, total, asset });
         } catch (err) {
-          results.push({ filePath, error: err instanceof Error ? err.message : 'Erro ao ler imagem' });
+          results[idx] = { filePath, error: err instanceof Error ? err.message : 'Erro ao ler imagem' };
           done++;
           mainWindow?.webContents.send('import:progress', { done, total });
         }
@@ -564,17 +569,40 @@ app.whenReady().then(() => {
       try {
         await fs.mkdir(outDir, { recursive: true });
         const total = project.spreads.length;
-        for (let i = 0; i < total; i++) {
-          if (exportCancelled) {
-            return { ok: false, canceled: true, error: 'Exportação cancelada pelo usuário.' };
+        const metaCache = new Map<string, Promise<{ origW: number; origH: number }>>();
+        const concurrency = Math.min(3, Math.max(2, Math.floor(os.cpus().length / 2)));
+        let nextIndex = 0;
+        let completed = 0;
+
+        const worker = async () => {
+          while (true) {
+            if (exportCancelled) return;
+            const idx = nextIndex++;
+            if (idx >= total) return;
+            const spread = project.spreads[idx];
+            const res = await exportSpreadMaximumQuality(
+              project,
+              spread,
+              idx,
+              outDir,
+              format,
+              jpegQuality,
+              metaCache,
+            );
+            completed++;
+            mainWindow?.webContents.send('export:progress', {
+              current: completed,
+              total,
+              fileName: res.fileName,
+            });
           }
-          const spread = project.spreads[i];
-          const res = await exportSpreadMaximumQuality(project, spread, i, outDir, format, jpegQuality);
-          mainWindow?.webContents.send('export:progress', {
-            current: i + 1,
-            total,
-            fileName: res.fileName,
-          });
+        };
+
+        const workerCount = Math.min(concurrency, Math.max(1, total));
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+        if (exportCancelled) {
+          return { ok: false, canceled: true, error: 'Exportação cancelada pelo usuário.' };
         }
         await writeExportManifestAndReadme(project, manifest, outDir);
         return { ok: true, outDir, count: total };

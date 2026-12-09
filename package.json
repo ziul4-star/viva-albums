@@ -1,6 +1,6 @@
 {
   "name": "viva-albums",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Diagramação rápida de álbuns fotográficos para Windows, inspirada no SmartAlbums: montagem automática, variações de layout, linha do tempo de lâminas, ajuste de luz/cor por foto, integração com Photoshop e exportação em 300 DPI. Gratuito, 100% local e open source (MIT).",
   "license": "MIT",
   "repository": {

@@ -7,11 +7,14 @@ import {
   DEFAULT_SETTINGS,
   addImages,
   createProject,
+  emptySpread,
   flipSpreadHorizontal,
   insertSpread,
+  layoutFresh,
   mergeSpreads,
   moveImageBetweenSpreads,
   moveImageToNewSpreadAt,
+  nameCompare,
   normalizeProject,
   splitSpread,
   spreadImageIds,
@@ -637,6 +640,91 @@ check('resolveKey round-trip reproduces layout', roundTripFail === 0, `${roundTr
       pSwap.images[assetsSwap[0].id].adjustments?.saturation === -20 &&
       pSwap.images[assetsSwap[2].id].adjustments?.temperature === 25 &&
       pSwap.images[assetsSwap[2].id].adjustments?.shadows === 10,
+  );
+}
+
+// 11. Natural name sorting (nameCompare, addImages, autoBuild default vs sortBy: 'date', layoutFresh)
+{
+  const makeNamedAsset = (id: string, fileName: string, tsOffsetMs: number, filePath = `C:\\Fotos\\${fileName}`): ImageAsset => ({
+    id,
+    filePath,
+    fileName,
+    fileSize: 4_000_000,
+    modifiedAtMs: 1700000000000 + tsOffsetMs,
+    fingerprint: `fp_${id}_${fileName}`,
+    previewVersion: 1,
+    widthPx: 4500,
+    heightPx: 3000,
+    aspect: 1.5,
+    exif: { captureTime: new Date(1700000000000 + tsOffsetMs).toISOString() },
+    rating: 0,
+    isFavorite: false,
+    status: 'ok',
+  });
+
+  // 11a. nameCompare natural numeric order despite inverted captureTime & modifiedAtMs
+  const unsortedNamed = [
+    makeNamedAsset('id_10', 'foto_10.jpg', 1000),
+    makeNamedAsset('id_2', 'foto_2.jpg', 2000),
+    makeNamedAsset('id_1', 'foto_1.jpg', 3000),
+  ];
+  const sortedByName = [...unsortedNamed].sort(nameCompare).map((a) => a.fileName);
+  check(
+    'nameCompare sorts foto_1.jpg, foto_2.jpg, foto_10.jpg naturally despite inverted timestamps',
+    sortedByName.join(',') === 'foto_1.jpg,foto_2.jpg,foto_10.jpg',
+    sortedByName.join(','),
+  );
+
+  // 11b. addImages inserts assets in nameCompare order without mutating input
+  const projAdd = createProject('SortAddImages', p20);
+  addImages(projAdd, unsortedNamed);
+  const insertedNames = Object.values(projAdd.images).map((a) => a.fileName);
+  check(
+    'addImages inserts images in nameCompare order without mutating input array',
+    insertedNames.join(',') === 'foto_1.jpg,foto_2.jpg,foto_10.jpg' &&
+      unsortedNamed.map((a) => a.fileName).join(',') === 'foto_10.jpg,foto_2.jpg,foto_1.jpg',
+    insertedNames.join(','),
+  );
+
+  // 11c. autoBuild(proj) default uses fileName order despite inverted EXIF dates
+  const projAuto = createProject('SortAutoBuild', p20);
+  addImages(projAuto, [
+    makeNamedAsset('id_10', 'foto_10.jpg', 1000),
+    makeNamedAsset('id_3', 'foto_3.jpg', 2000),
+    makeNamedAsset('id_2', 'foto_2.jpg', 3000),
+    makeNamedAsset('id_1', 'foto_1.jpg', 4000),
+  ]);
+  const resByName = autoBuild(projAuto);
+  const spread0Names = spreadImageIds(resByName.spreads[0]).map((id) => projAuto.images[id].fileName);
+  const spread1Names = spreadImageIds(resByName.spreads[1]).map((id) => projAuto.images[id].fileName);
+  check(
+    'autoBuild(proj) default builds spreads in natural fileName order despite inverted EXIF dates',
+    spread0Names.join(',') === 'foto_1.jpg,foto_2.jpg' && spread1Names.join(',') === 'foto_3.jpg,foto_10.jpg',
+    `[0]=${spread0Names.join(',')} [1]=${spread1Names.join(',')}`,
+  );
+
+  // 11d. autoBuild(proj, { sortBy: 'date' }) sorts spreads by captureTime when requested
+  const resByDate = autoBuild(projAuto, { sortBy: 'date' });
+  const dateSpread0Names = spreadImageIds(resByDate.spreads[0]).map((id) => projAuto.images[id].fileName);
+  const dateSpread1Names = spreadImageIds(resByDate.spreads[1]).map((id) => projAuto.images[id].fileName);
+  check(
+    "autoBuild(proj, { sortBy: 'date' }) builds spreads in captureTime order when explicitly requested",
+    dateSpread0Names.join(',') === 'foto_10.jpg,foto_3.jpg' && dateSpread1Names.join(',') === 'foto_2.jpg,foto_1.jpg',
+    `[0]=${dateSpread0Names.join(',')} [1]=${dateSpread1Names.join(',')}`,
+  );
+
+  // 11e. layoutFresh places photos on a spread in natural fileName order
+  const projFresh = createProject('SortLayoutFresh', p30);
+  addImages(projFresh, unsortedNamed);
+  const spFresh = emptySpread();
+  layoutFresh(projFresh, spFresh, ['id_10', 'id_2', 'id_1']);
+  const orderedFrameNames = [...spFresh.frames]
+    .sort((a, b) => a.rect.x - b.rect.x || a.rect.y - b.rect.y)
+    .map((f) => projFresh.images[f.imageId!].fileName);
+  check(
+    'layoutFresh places photos in natural fileName order (foto_1.jpg, foto_2.jpg, foto_10.jpg)',
+    orderedFrameNames.join(',') === 'foto_1.jpg,foto_2.jpg,foto_10.jpg',
+    orderedFrameNames.join(','),
   );
 }
 

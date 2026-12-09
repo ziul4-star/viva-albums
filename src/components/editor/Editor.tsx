@@ -34,6 +34,7 @@ import {
   layoutWithKey,
   moveImageBetweenSpreads,
   moveImageToNewSpreadAt,
+  nameCompare,
   removeImageFromSpread,
   rotateSpreadPhotos,
   updateSettings,
@@ -474,7 +475,7 @@ function Shell({ onExitHome }: { onExitHome: () => void }) {
     window.addEventListener('pointerup', up);
   };
 
-  const lightboxList = useMemo(() => Object.values(project.images), [project.images]);
+  const lightboxList = useMemo(() => Object.values(project.images).sort(nameCompare), [project.images]);
   const lightboxAsset = lightboxImageId ? project.images[lightboxImageId] : undefined;
 
   return (
